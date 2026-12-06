@@ -333,10 +333,13 @@ def test_business_readme_contract_and_prefix_cache_stability(tmp_path: Path) -> 
     assert msgs_a[0]["content"] == msgs_b[0]["content"]
     assert readme in msgs_a[0]["content"]
     assert "{col_name}" not in MINIMAL_PROFILE_SYSTEM_PROMPT
+    assert "<few_shot_examples>" not in MINIMAL_PROFILE_SYSTEM_PROMPT
 
     assert msgs_a[1]["role"] == "user"
-    assert "INTEGER (đã chuẩn hóa từ CURRENCY)" in msgs_a[1]["content"]
-    assert "ISO_DATE (YYYY-MM-DD, đã chuẩn hóa từ SLASH_DATE)" in msgs_b[1]["content"]
+    assert "Định dạng:" not in msgs_a[1]["content"]
+    assert "đã chuẩn hóa từ" not in msgs_a[1]["content"]
+    assert "Định dạng:" not in msgs_b[1]["content"]
+    assert "đã chuẩn hóa từ" not in msgs_b[1]["content"]
 
     # Empty README uses explicit placeholder
     empty_msgs = summarizer.build_minimal_messages(
@@ -393,7 +396,6 @@ def test_clean_minimal_summary_sanitization() -> None:
         raw_text='<think>phân tích...</think>\n<output>Cột "ma_hd" lưu mã hóa đơn.\n\nGiải thích thêm</output>',
         table_name="HoaDon",
         col_name="ma_hd",
-        data_format="FIXED_CODE",
     )
     assert cleaned == 'Cột "ma_hd" lưu mã hóa đơn.'
 
@@ -401,9 +403,8 @@ def test_clean_minimal_summary_sanitization() -> None:
         raw_text="<think>chỉ có suy nghĩ bị cắt cụt...",
         table_name="HoaDon",
         col_name="ma_hd",
-        data_format="FIXED_CODE",
     )
-    assert fallback == 'Cột "ma_hd" thuộc bảng "HoaDon"; định dạng FIXED_CODE.'
+    assert fallback == 'Cột "ma_hd" thuộc bảng "HoaDon".'
 
 
 def test_summarizer_e2e_with_raw_profiler_and_calendar(tmp_path: Path) -> None:
@@ -481,13 +482,14 @@ def test_summarizer_e2e_with_raw_profiler_and_calendar(tmp_path: Path) -> None:
     assert gia_von["data_format"] == "INTEGER"
     assert gia_von["sqlite_type"] == "INTEGER"
     assert gia_von["cleaned_from"] == "CURRENCY"
-    assert "Định dạng: INTEGER (đã chuẩn hóa từ CURRENCY)" in gia_von["maximal_profile"]
-    assert "Khoảng: 4500 → 16000" in gia_von["maximal_profile"]
+    assert "Định dạng INTEGER" in gia_von["maximal_profile"]
+    assert "đã chuẩn hóa từ" not in gia_von["maximal_profile"]
+    assert "từ 4500 đến 16000" in gia_von["maximal_profile"]
 
     ngay_ban = processed["BanHang.ngay_ban"]
     assert ngay_ban["data_format"] == "ISO_DATE"
     assert ngay_ban["cleaned_from"] == "SLASH_DATE"
-    assert "Khoảng: 2025-05-01 → 2025-05-03" in ngay_ban["maximal_profile"]
+    assert "từ 2025-05-01 đến 2025-05-03" in ngay_ban["maximal_profile"]
 
     # Containment FK -> PK join discovered and reflected in both metadata and maximal_profile
     bh_ma_sp = processed["BanHang.ma_sp"]
@@ -497,7 +499,9 @@ def test_summarizer_e2e_with_raw_profiler_and_calendar(tmp_path: Path) -> None:
     assert jc["containment"] == 1.0
     assert jc["direction"] == "fk_to_pk"
     assert jc["is_target_unique"] is True
-    assert 'Ứng viên Join: "SanPham"."ma_sp" (bao phủ 1.00' in bh_ma_sp["maximal_profile"]
+    assert 'Join: "SanPham"."ma_sp" (khóa chính).' in bh_ma_sp["maximal_profile"]
+    assert "bao phủ" not in bh_ma_sp["maximal_profile"]
+    assert "Jaccard" not in bh_ma_sp["maximal_profile"]
 
     # Calendar summarization uses DEFAULT_CALENDAR_README by default
     cal_stub = _StubSummarizeEngine()
@@ -566,7 +570,7 @@ def test_summarizer_real_biz_101_smoke() -> None:
     gia_ban = processed["ban_hang.Giá bán"]
     assert gia_ban["data_format"] == "INTEGER"
     assert gia_ban["cleaned_from"] == "CURRENCY"
-    assert "Khoảng: 4000 → 1200000" in gia_ban["maximal_profile"]
+    assert "từ 4000 đến 1200000" in gia_ban["maximal_profile"]
 
     ngay_thang = processed["ban_hang.Ngày tháng"]
     assert any(j["target"] == "calendar.date" for j in ngay_thang["join_candidates"])

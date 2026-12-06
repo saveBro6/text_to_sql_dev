@@ -39,10 +39,10 @@ def test_empty_column_composition() -> None:
         table_ctx=table_ctx,
     )
 
-    assert "Cột rỗng 100%, không sử dụng" in result
-    assert "Không NULL" not in result
-    assert "Khoảng:" not in result
-    assert "Tập giá trị đầy đủ:" not in result
+    assert "cột rỗng 100%, không sử dụng" in result
+    assert "không NULL" not in result
+    assert "từ " not in result
+    assert "tập giá trị đầy đủ:" not in result
 
     col_stats_unparsed = {**col_stats, "unparsed_count": 5}
     result_unparsed = compose_maximal_profile(
@@ -81,8 +81,8 @@ def test_constant_column_displays_single_value() -> None:
         table_ctx=table_ctx,
     )
 
-    assert "Cột hằng số (giá trị duy nhất: 'Hoàn thành'), không có ý nghĩa khi lọc/nhóm" in result
-    assert "Khoảng:" not in result
+    assert "cột hằng số ('Hoàn thành'), không dùng để lọc/nhóm" in result
+    assert "từ " not in result
 
     result_no_sample = compose_maximal_profile(
         minimal_profile="Trạng thái mặc định.",
@@ -91,7 +91,7 @@ def test_constant_column_displays_single_value() -> None:
         col_stats={**col_stats, "top_10_samples": {}},
         table_ctx=table_ctx,
     )
-    assert "Cột hằng số (chỉ 1 giá trị duy nhất), không có ý nghĩa khi lọc/nhóm" in result_no_sample
+    assert "cột hằng số (chỉ 1 giá trị duy nhất), không dùng để lọc/nhóm" in result_no_sample
 
 
 def test_cleaned_formats_provenance_and_ranges() -> None:
@@ -122,8 +122,10 @@ def test_cleaned_formats_provenance_and_ranges() -> None:
         },
         table_ctx=table_ctx,
     )
-    assert "Định dạng: INTEGER (đã chuẩn hóa từ CURRENCY)" in price_res
-    assert "Khoảng: 4000 → 1200000" in price_res
+    assert "Định dạng INTEGER" in price_res
+    assert "đã chuẩn hóa từ" not in price_res
+    assert "từ 4000 đến 1200000" in price_res
+    assert " | " not in price_res
 
     # 2. REAL column gets range bounds
     real_res = compose_maximal_profile(
@@ -141,10 +143,10 @@ def test_cleaned_formats_provenance_and_ranges() -> None:
         },
         table_ctx=table_ctx,
     )
-    assert "Định dạng: REAL" in real_res
-    assert "Khoảng: 0.0 → 15.5" in real_res
+    assert "Định dạng REAL" in real_res
+    assert "từ 0.0 đến 15.5" in real_res
 
-    # 3. ISO_DATE cleaned from DATE_MIXED with unparsed_count
+    # 3. ISO_DATE cleaned from DATE_MIXED with unparsed_count (no provenance text)
     date_res = compose_maximal_profile(
         minimal_profile="Ngày bán hàng.",
         table_name="Sales",
@@ -162,9 +164,10 @@ def test_cleaned_formats_provenance_and_ranges() -> None:
         },
         table_ctx=table_ctx,
     )
-    assert "Định dạng: ISO_DATE (YYYY-MM-DD, đã chuẩn hóa từ DATE_MIXED)" in date_res
-    assert "Chứa 10/1,000 giá trị NULL (1.0%), gồm 2 giá trị lỗi định dạng" in date_res
-    assert "Khoảng: 2025-01-01 → 2026-08-24" in date_res
+    assert "Định dạng ISO_DATE (YYYY-MM-DD)" in date_res
+    assert "đã chuẩn hóa từ" not in date_res
+    assert "chứa 10/1,000 NULL (1.0%), gồm 2 lỗi định dạng" in date_res
+    assert "từ 2025-01-01 đến 2026-08-24" in date_res
 
     # 4. FREE_TEXT and JSON_STRING do not emit range bounds
     free_res = compose_maximal_profile(
@@ -183,8 +186,8 @@ def test_cleaned_formats_provenance_and_ranges() -> None:
         },
         table_ctx=table_ctx,
     )
-    assert "Định dạng: FREE_TEXT (tối đa 420 ký tự)" in free_res
-    assert "Khoảng:" not in free_res
+    assert "Định dạng FREE_TEXT (tối đa 420 ký tự)" in free_res
+    assert "từ A đến Z" not in free_res
 
     json_res = compose_maximal_profile(
         minimal_profile="Dữ liệu JSON.",
@@ -202,8 +205,8 @@ def test_cleaned_formats_provenance_and_ranges() -> None:
         },
         table_ctx=table_ctx,
     )
-    assert "Định dạng: JSON_STRING" in json_res
-    assert "Khoảng:" not in json_res
+    assert "Định dạng JSON_STRING" in json_res
+    assert 'từ {"a":1} đến {"z":9}' not in json_res
 
 
 def test_primary_key_and_unique_with_nulls_semantics() -> None:
@@ -226,10 +229,10 @@ def test_primary_key_and_unique_with_nulls_semantics() -> None:
         },
         table_ctx=TableContext("Products", 250, False, False, ()),
     )
-    assert "Định dạng: FIXED_CODE (độ dài 6 ký tự)" in pk_res
-    assert "Không NULL (250 dòng)" in pk_res
-    assert "250 giá trị duy nhất (ứng viên khóa chính)" in pk_res
-    assert "Khoảng: SP0001 → SP0250" in pk_res
+    assert "Định dạng FIXED_CODE (6 ký tự)" in pk_res
+    assert "không NULL (250 dòng)" in pk_res
+    assert "250 giá trị duy nhất (khóa chính)" in pk_res
+    assert "từ SP0001 đến SP0250" in pk_res
 
     # 2. Unique among non-NULLs but has NULLs -> NOT a full PK candidate (real biz_103 case)
     nullable_unique_res = compose_maximal_profile(
@@ -249,8 +252,8 @@ def test_primary_key_and_unique_with_nulls_semantics() -> None:
         },
         table_ctx=TableContext("DonHang_ChiTiet", 45534, False, False, ()),
     )
-    assert "ứng viên khóa chính" not in nullable_unique_res
-    assert "18,133 giá trị không NULL đều duy nhất (có chứa NULL)" in nullable_unique_res
+    assert "(khóa chính)" not in nullable_unique_res
+    assert "18,133 giá trị không NULL đều duy nhất" in nullable_unique_res
 
     # 3. Unique STRING referenced as PK in a join (direction='pk_to_fk') -> PK candidate
     pk_join = [
@@ -279,8 +282,10 @@ def test_primary_key_and_unique_with_nulls_semantics() -> None:
         table_ctx=TableContext("Products", 50, False, False, ()),
         joins=pk_join,
     )
-    assert "50 giá trị duy nhất (ứng viên khóa chính)" in joined_pk_res
-    assert '(bao phủ 1.00, Jaccard 0.95, khóa ngoại)' in joined_pk_res
+    assert "50 giá trị duy nhất (khóa chính)" in joined_pk_res
+    assert 'Join: "Orders"."product_name" (khóa ngoại).' in joined_pk_res
+    assert "bao phủ" not in joined_pk_res
+    assert "Jaccard" not in joined_pk_res
 
     # 4. Unique INTEGER cleaned from CURRENCY without PK join -> NOT PK candidate
     unique_currency_res = compose_maximal_profile(
@@ -297,8 +302,8 @@ def test_primary_key_and_unique_with_nulls_semantics() -> None:
         },
         table_ctx=TableContext("Daily", 30, False, False, ()),
     )
-    assert "ứng viên khóa chính" not in unique_currency_res
-    assert "30 giá trị khác nhau (không trùng lặp)" in unique_currency_res
+    assert "(khóa chính)" not in unique_currency_res
+    assert "30 giá trị duy nhất" in unique_currency_res
 
 
 def test_repeated_identifier_structural_guidance() -> None:
@@ -321,7 +326,7 @@ def test_repeated_identifier_structural_guidance() -> None:
         },
         table_ctx=TableContext("Imports", 1373, False, False, ()),
     )
-    assert "441 giá trị khác nhau; mã lặp lại trên nhiều dòng (dùng COUNT(DISTINCT ...) khi đếm)" in fixed_res
+    assert "441 giá trị khác nhau (mã lặp lại, dùng COUNT(DISTINCT ...))" in fixed_res
 
     # Case B: Variable-length STRING acting as FK to a unique PK target
     fk_join = [
@@ -350,11 +355,11 @@ def test_repeated_identifier_structural_guidance() -> None:
         table_ctx=TableContext("Orders", 1000, False, False, ()),
         joins=fk_join,
     )
-    assert "mã lặp lại trên nhiều dòng (dùng COUNT(DISTINCT ...) khi đếm)" in fk_res
+    assert "mã lặp lại, dùng COUNT(DISTINCT ...)" in fk_res
 
 
 def test_full_enumeration_frequent_and_dominant_ratio() -> None:
-    """Verify distinct <= 10 full enum, > 10 top-5 without counts, and unsorted dominant check."""
+    """Verify distinct <= 10 full enum, > 10 top-10 without counts, and unsorted dominant check."""
     enum_res = compose_maximal_profile(
         minimal_profile="Trạng thái đơn hàng.",
         table_name="Orders",
@@ -369,8 +374,8 @@ def test_full_enumeration_frequent_and_dominant_ratio() -> None:
         },
         table_ctx=TableContext("Orders", 1000, False, False, ()),
     )
-    assert "Tập giá trị đầy đủ: 'Huy' (40), 'Xong' (950), 'Dang_giao' (10)" in enum_res
-    assert "Giá trị áp đảo: 'Xong' (chiếm 95%)" in enum_res
+    assert "tập giá trị đầy đủ: 'Huy' (40), 'Xong' (950), 'Dang_giao' (10)" in enum_res
+    assert "giá trị áp đảo: 'Xong' (95%)" in enum_res
 
     # table_ctx=None still detects dominant value on full enums
     no_ctx_res = compose_maximal_profile(
@@ -386,7 +391,7 @@ def test_full_enumeration_frequent_and_dominant_ratio() -> None:
         },
         table_ctx=None,
     )
-    assert "Giá trị áp đảo: 'A' (chiếm 92%)" in no_ctx_res
+    assert "giá trị áp đảo: 'A' (92%)" in no_ctx_res
 
     freq_res = compose_maximal_profile(
         minimal_profile="Đơn vị tính.",
@@ -404,11 +409,22 @@ def test_full_enumeration_frequent_and_dominant_ratio() -> None:
                 "1 chai": 5612,
                 "3": 3451,
                 "4": 1200,
+                "5": 1100,
+                "6": 900,
+                "7": 800,
+                "8": 700,
+                "9": 600,
+                "10": 500,
             },
         },
         table_ctx=TableContext("ChiTietDon", 100000, False, False, ()),
     )
-    assert "Giá trị phổ biến: '1', '2', '1 gói', '1 chai', '3'" in freq_res
+    assert (
+        "giá trị phổ biến: '1', '2', '1 gói', '1 chai', '3', '4', '5', '6', '7', '8'"
+        in freq_res
+    )
+    assert "'9'" not in freq_res
+    assert "'10'" not in freq_res
     assert "26,296" not in freq_res
     assert "(26296)" not in freq_res
 
@@ -435,8 +451,8 @@ def test_unified_view_notice() -> None:
         ),
     )
     assert (
-        "Bảng thuộc VIEW hợp nhất 2 bảng phân vùng (BanHang_2025, BanHang_2026); "
-        "ưu tiên truy vấn VIEW này" in result
+        "Thuộc VIEW hợp nhất 2 bảng (BanHang_2025, BanHang_2026); "
+        "ưu tiên truy vấn VIEW này." in result
     )
 
 
@@ -593,10 +609,12 @@ def test_build_join_index_containment_ranking_and_date_cast() -> None:
         joins=bh_date_joins,
     )
     assert (
-        'Ứng viên Join: "calendar"."date" (bao phủ 1.00, Jaccard 0.31, khóa chính, so khớp ngày YYYY-MM-DD)'
+        'Join: "calendar"."date" (khóa chính, so khớp ngày YYYY-MM-DD).'
         in composed_dt
     )
-    assert "mã lặp lại trên nhiều dòng" not in composed_dt
+    assert "bao phủ" not in composed_dt
+    assert "Jaccard" not in composed_dt
+    assert "mã lặp lại" not in composed_dt
     assert "COUNT(DISTINCT" not in composed_dt
 
 

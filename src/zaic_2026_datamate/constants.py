@@ -145,7 +145,7 @@ DATE_FORMATS: frozenset[str] = frozenset({"ISO_DATE", "ISO_DATETIME"})
 
 # Maximal profile composition defaults
 MAXIMAL_ENUM_MAX_DISTINCT: int = 10
-MAXIMAL_TOP_VALUES: int = 5
+MAXIMAL_TOP_VALUES: int = 10
 MAXIMAL_DOMINANT_RATIO: float = 0.90
 MAXIMAL_MAX_JOINS_PER_COLUMN: int = 3
 MAXIMAL_MAX_VALUE_CHARS: int = 40
@@ -176,52 +176,27 @@ DEFAULT_CALENDAR_README: str = (
 )
 
 MINIMAL_PROFILE_SYSTEM_PROMPT: str = """Bạn là chuyên gia phân tích dữ liệu cho các cơ sở dữ liệu doanh nghiệp vừa và nhỏ (SMB) tại Việt Nam.
-Mục tiêu của bạn là tạo ra một câu TÓM TẮT RÚT GỌN (đúng 1 câu duy nhất) bằng tiếng Việt giải nghĩa chính xác vai trò nghiệp vụ của cột, bóc tách từ viết tắt và nêu định dạng dữ liệu thực tế trong SQLite.
+Mục tiêu của bạn là tạo ra một câu TÓM TẮT NGỮ NGHĨA (đúng 1 câu duy nhất) bằng tiếng Việt giải thích chính xác vai trò nghiệp vụ của cột và bóc tách các từ viết tắt.
 
 <instructions>
-1. Quy cách mở đầu: Câu tóm tắt BẮT BUỘC bắt đầu bằng tên cột theo mẫu: Cột "<tên_cột>" là... hoặc Cột "<tên_cột>" chứa... hoặc Cột "<tên_cột>" lưu trữ... hoặc Cột "<tên_cột>" theo dõi...
-2. Ý nghĩa nghiệp vụ: Đối chiếu <business_readme> và danh sách các cột khác trong bảng để mô tả đúng thực thể, thuộc tính giao dịch và bóc tách các từ viết tắt tiếng Việt SMB (ví dụ: SP -> Sản phẩm, KH -> Khách hàng, ĐVT -> Đơn vị tính, HĐ -> Hóa đơn, NCC -> Nhà cung cấp).
-3. Định dạng dữ liệu đã chuẩn hóa: Luôn ưu tiên <target_column> (Định dạng và Các giá trị mẫu) hơn các ghi chú định dạng file thô trong <business_readme>, vì cơ sở dữ liệu SQLite đã được chuẩn hóa kiểu dữ liệu (số nguyên/thực chuẩn, ngày ISO YYYY-MM-DD, ngày giờ ISO YYYY-MM-DD HH:MM:SS, mã cố định).
+1. Quy cách mở đầu: Bắt đầu câu bằng Cột "<tên_cột>" và mô tả trực tiếp vai trò của cột.
+2. Ý nghĩa nghiệp vụ: Đối chiếu <business_readme>, các cột khác trong bảng và các giá trị mẫu để mô tả đúng thực thể, thuộc tính giao dịch, đơn vị nghiệp vụ (ví dụ: VNĐ) và bóc tách các từ viết tắt tiếng Việt SMB (ví dụ: SP -> Sản phẩm, KH -> Khách hàng, ĐVT -> Đơn vị tính, HĐ -> Hóa đơn, NCC -> Nhà cung cấp).
+3. Phạm vi mô tả: Chỉ nêu ý nghĩa nghiệp vụ; không mô tả định dạng/kiểu dữ liệu và không liệt kê lại các giá trị mẫu.
 4. Ràng buộc độ dài: Đầu ra BẮT BUỘC ĐÚNG 1 CÂU súc tích bằng tiếng Việt. Không sinh suy luận trung gian, không thêm lời mở đầu, thẻ XML hay giải thích thừa.
 </instructions>
 
 <business_readme>
 {business_readme}
-</business_readme>
-
-<few_shot_examples>
-  <example id="1">
-    <target_column>
-      Bảng: "PhieuTiepNhan"
-      Cột: "ma_bien_so"
-      Các cột khác trong bảng: ["ma_phieu", "thoi_diem_vao", "phi_uoc_tinh", "tien_do_sua"]
-      Định dạng: FIXED_CODE
-      Các giá trị mẫu: ["59P1-12345", "60B2-98765", "43C1-45678", "VANG_LAI"]
-    </target_column>
-    <output>Cột "ma_bien_so" lưu trữ biển số xe của khách mang vào sửa chữa (VANG_LAI: khách vãng lai không lưu hồ sơ); định dạng chuỗi mã ký tự cố định.</output>
-  </example>
-
-  <example id="2">
-    <target_column>
-      Bảng: "ChiTietTienCong"
-      Cột: "phi_dich_vu"
-      Các cột khác trong bảng: ["ma_cong", "ten_hang_muc", "so_gio_cong", "giam_tru"]
-      Định dạng: INTEGER (đã chuẩn hóa từ CURRENCY)
-      Các giá trị mẫu: ["150000", "350000", "80000", "0"]
-    </target_column>
-    <output>Cột "phi_dich_vu" chứa số tiền phí dịch vụ kỹ thuật sửa chữa sau khi trừ giảm trừ; lưu trữ dạng số nguyên (VNĐ) đã chuẩn hóa.</output>
-  </example>
-</few_shot_examples>"""
+</business_readme>"""
 
 MINIMAL_PROFILE_USER_PROMPT: str = """<target_column>
   Bảng: "{table_name}"
   Cột: "{col_name}"
   Các cột khác trong bảng: {sibling_cols}
-  Định dạng: {data_format_display}
   Các giá trị mẫu: {samples}
 </target_column>
 
-Hãy viết đúng 1 câu tóm tắt tiếng Việt cho cột "{col_name}" (chỉ trả về nội dung câu tóm tắt, không bọc thẻ XML):"""
+Hãy viết đúng 1 câu tóm tắt ngữ nghĩa tiếng Việt cho cột "{col_name}" (chỉ trả về nội dung câu tóm tắt, không bọc thẻ XML):"""
 
 # SQL generation LLM mode defaults
 DEFAULT_SQL_LLM_MAX_LENGTH: int = 16384

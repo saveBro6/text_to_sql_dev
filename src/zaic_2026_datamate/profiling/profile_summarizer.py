@@ -131,7 +131,6 @@ def _clean_minimal_summary(
     raw_text: str,
     table_name: str,
     col_name: str,
-    data_format: str,
 ) -> str:
     """Sanitize raw LLM output into a single clean Vietnamese summary sentence."""
     cleaned = _strip_thinking_blocks(raw_text)
@@ -144,7 +143,7 @@ def _clean_minimal_summary(
         if single_line:
             return single_line
 
-    return f'Cột "{col_name}" thuộc bảng "{table_name}"; định dạng {data_format}.'
+    return f'Cột "{col_name}" thuộc bảng "{table_name}".'
 
 
 def _prepare_readme(
@@ -158,29 +157,6 @@ def _prepare_readme(
     if len(normalized) > max_chars:
         return f"{normalized[:max_chars].rstrip()}\n...(đã rút gọn do vượt giới hạn độ dài)"
     return normalized
-
-
-def _format_minimal_data_format(col_stats: ColumnProfile | dict[str, Any]) -> str:
-    """Format cleaned column type and provenance concisely for the minimal prompt."""
-    data_format = str(col_stats.get("data_format") or "STRING")
-    cleaned_from = col_stats.get("cleaned_from")
-    is_fixed_length = bool(col_stats.get("is_fixed_length"))
-    min_str_len = col_stats.get("min_str_len")
-
-    if data_format == "FIXED_CODE" and is_fixed_length and min_str_len is not None:
-        base = f"FIXED_CODE (độ dài {min_str_len} ký tự)"
-    elif data_format == "ISO_DATE":
-        base = "ISO_DATE (YYYY-MM-DD)"
-    elif data_format == "ISO_DATETIME":
-        base = "ISO_DATETIME (YYYY-MM-DD HH:MM:SS)"
-    else:
-        base = data_format
-
-    if cleaned_from:
-        if base.endswith(")"):
-            return f"{base[:-1]}, đã chuẩn hóa từ {cleaned_from})"
-        return f"{base} (đã chuẩn hóa từ {cleaned_from})"
-    return base
 
 
 def _sanitize_sample_value(
@@ -503,13 +479,12 @@ class ProfileLLMSummarizer:
     ) -> list[ChatMessage]:
         """Construct [system, user] chat messages with business_readme in the shared system prefix.
 
-        Keeping instructions, business_readme, and few-shot examples exclusively in the
-        system message makes the tokenized prefix identical across all columns of a business,
+        Keeping instructions and business_readme exclusively in the system message
+        makes the tokenized prefix identical across all columns of a business,
         maximizing vLLM Automatic Prefix Caching hit rates.
         """
         _ = total_rows
         readme_text = _prepare_readme(business_readme)
-        data_format_display = _format_minimal_data_format(col_stats)
         samples = [
             _sanitize_sample_value(v)
             for v in (col_stats.get("sample_values") or [])[:5]
@@ -522,7 +497,6 @@ class ProfileLLMSummarizer:
             table_name=table_name,
             col_name=col_name,
             sibling_cols=sibling_cols,
-            data_format_display=data_format_display,
             samples=samples,
         )
         return [
@@ -627,7 +601,6 @@ class ProfileLLMSummarizer:
                 raw_text=raw_summary,
                 table_name=tbl_name,
                 col_name=c_name,
-                data_format=data_format,
             )
 
             tbl_ctx = table_ctx_map.get(tbl_name)

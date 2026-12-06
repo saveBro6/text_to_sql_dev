@@ -1,8 +1,8 @@
 """Deterministic Maximal Profile Composer.
 
 Combines minimal semantic profile with cleaned raw profiling statistics,
-cleaning provenance, unified view metadata, and Containment + Jaccard
-cross-table join candidates without LLM inference or hardcoded column heuristics.
+unified view metadata, and structural cross-table join candidates without
+LLM inference or hardcoded column heuristics.
 """
 
 from __future__ import annotations
@@ -72,31 +72,33 @@ def _resolve_direction(src_unique: bool, dst_unique: bool) -> JoinDirection:
 
 
 def _format_type_segment(col_stats: ColumnProfile | dict[str, Any]) -> str:
-    """Build the format and cleaning provenance segment for a cleaned column."""
+    """Build the concise format phrase for a cleaned column without provenance noise."""
     data_format = str(col_stats.get("data_format") or "STRING")
     is_fixed_length = bool(col_stats.get("is_fixed_length"))
     min_str_len = col_stats.get("min_str_len")
     max_str_len = col_stats.get("max_str_len")
-    cleaned_from = col_stats.get("cleaned_from")
 
     if data_format == "FIXED_CODE" and is_fixed_length and min_str_len is not None:
-        base = f"Định dạng: FIXED_CODE (độ dài {min_str_len} ký tự)"
-    elif data_format == "ISO_DATE":
-        base = "Định dạng: ISO_DATE (YYYY-MM-DD)"
-    elif data_format == "ISO_DATETIME":
-        base = "Định dạng: ISO_DATETIME (YYYY-MM-DD HH:MM:SS)"
-    elif data_format == "FREE_TEXT" and max_str_len is not None:
-        base = f"Định dạng: FREE_TEXT (tối đa {int(max_str_len):,} ký tự)"
-    elif is_fixed_length and min_str_len is not None and data_format == "STRING":
-        base = f"Định dạng: STRING (độ dài {min_str_len} ký tự)"
-    else:
-        base = f"Định dạng: {data_format}"
+        return f"Định dạng FIXED_CODE ({min_str_len} ký tự)"
+    if data_format == "ISO_DATE":
+        return "Định dạng ISO_DATE (YYYY-MM-DD)"
+    if data_format == "ISO_DATETIME":
+        return "Định dạng ISO_DATETIME (YYYY-MM-DD HH:MM:SS)"
+    if data_format == "FREE_TEXT" and max_str_len is not None:
+        return f"Định dạng FREE_TEXT (tối đa {int(max_str_len):,} ký tự)"
+    if is_fixed_length and min_str_len is not None and data_format == "STRING":
+        return f"Định dạng STRING ({min_str_len} ký tự)"
+    return f"Định dạng {data_format}"
 
-    if cleaned_from:
-        if base.endswith(")"):
-            return f"{base[:-1]}, đã chuẩn hóa từ {cleaned_from})"
-        return f"{base} (đã chuẩn hóa từ {cleaned_from})"
-    return base
+
+def _ensure_period(text: str) -> str:
+    """Ensure a sentence ends with terminal punctuation."""
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    if stripped[-1] in ".!?":
+        return stripped
+    return f"{stripped}."
 
 
 def build_table_context(
@@ -260,43 +262,25 @@ def compose_maximal_profile(
     table_ctx: TableContext | None = None,
     joins: list[JoinRef] | None = None,
 ) -> str:
-    """Deterministically assemble a comprehensive metadata profile string.
+    """Deterministically assemble a concise, natural-prose metadata profile string.
 
-    Segments are combined in a canonical order:
+    Sentences are combined in a canonical order:
       1. Minimal semantic summary (lead-in)
-      2. Unified VIEW notice (if applicable)
-      3. Cleaned format & cleaning provenance
-      4. Null distribution, empty status, and unparsed cell warnings
-      5. Cardinality, uniqueness, and structural key / repeated-code guidance
-      6. Typed numerical / ISO date / fixed-code range bounds
-      7. Full enumeration (distinct <= 10) or top frequent values
-      8. Dominant value flag (if >= 90% concentration)
-      9. Cross-table containment join candidates
+      2. Compact statistical sentence (format, NULLs, cardinality/key role, range,
+         enumeration/common values, and dominant value flag)
+      3. Optional structural sentences (unified VIEW notice and cross-table joins)
     """
     _ = (table_name, col_name)
-    segments: list[str] = []
+    sentences: list[str] = []
 
     # 1. Minimal profile lead-in
-    clean_min = minimal_profile.strip()
+    clean_min = _ensure_period(minimal_profile)
     if clean_min:
-        segments.append(clean_min)
+        sentences.append(clean_min)
 
-    # 2. Unified VIEW notice
-    if table_ctx and table_ctx.is_unified_view and table_ctx.source_tables:
-        sources_str = ", ".join(table_ctx.source_tables[:5])
-        if len(table_ctx.source_tables) > 5:
-            sources_str += "..."
-        segments.append(
-            f"Bảng thuộc VIEW hợp nhất {len(table_ctx.source_tables)} bảng phân vùng "
-            f"({sources_str}); ưu tiên truy vấn VIEW này"
-        )
-
-    # 3. Cleaned format & provenance
+    # 2. Compact statistical sentence
     data_format = str(col_stats.get("data_format") or "STRING")
     cleaned_from = col_stats.get("cleaned_from")
-    segments.append(_format_type_segment(col_stats))
-
-    # 4. Null distribution & cleaning unparsed count
     null_count = int(col_stats.get("null_count", 0) or 0)
     unparsed_count = int(col_stats.get("unparsed_count", 0) or 0)
     total_rows = table_ctx.row_count if table_ctx else 0
@@ -306,27 +290,32 @@ def compose_maximal_profile(
         data_format == "EMPTY" or (total_rows > 0 and null_count >= total_rows)
     )
 
+    main_clauses: list[str] = [_format_type_segment(col_stats)]
+
+    # 2a. Null distribution & cleaning unparsed count
     if is_completely_empty:
         if unparsed_count > 0:
-            segments.append(
-                f"Cột rỗng 100%, không sử dụng "
+            main_clauses.append(
+                f"cột rỗng 100%, không sử dụng "
                 f"({unparsed_count:,} giá trị lỗi định dạng đã chuyển NULL)"
             )
         else:
-            segments.append("Cột rỗng 100%, không sử dụng")
+            main_clauses.append("cột rỗng 100%, không sử dụng")
     elif total_rows > 0:
         if null_count == 0:
-            segments.append(f"Không NULL ({total_rows:,} dòng)")
+            main_clauses.append(f"không NULL ({total_rows:,} dòng)")
         else:
             pct = (null_count / total_rows) * 100
-            null_seg = f"Chứa {null_count:,}/{total_rows:,} giá trị NULL ({pct:.1f}%)"
+            null_seg = f"chứa {null_count:,}/{total_rows:,} NULL ({pct:.1f}%)"
             if unparsed_count > 0:
-                null_seg += f", gồm {unparsed_count:,} giá trị lỗi định dạng"
-            segments.append(null_seg)
+                null_seg += f", gồm {unparsed_count:,} lỗi định dạng"
+            main_clauses.append(null_seg)
     elif unparsed_count > 0:
-        segments.append(f"Gồm {unparsed_count:,} giá trị lỗi định dạng đã chuyển NULL")
+        main_clauses.append(
+            f"gồm {unparsed_count:,} giá trị lỗi định dạng đã chuyển NULL"
+        )
 
-    # 5. Cardinality & structural key semantics
+    # 2b. Cardinality & structural key semantics
     distinct_count = int(col_stats.get("distinct_count", 0) or 0)
     top_samples: dict[str, int] = col_stats.get("top_10_samples") or {}
     join_list = joins or []
@@ -346,13 +335,13 @@ def compose_maximal_profile(
         if distinct_count == 1:
             if top_samples:
                 only_val = next(iter(top_samples.keys()))
-                segments.append(
-                    f"Cột hằng số (giá trị duy nhất: '{_truncate_val(only_val)}'), "
-                    "không có ý nghĩa khi lọc/nhóm"
+                main_clauses.append(
+                    f"cột hằng số ('{_truncate_val(only_val)}'), "
+                    "không dùng để lọc/nhóm"
                 )
             else:
-                segments.append(
-                    "Cột hằng số (chỉ 1 giá trị duy nhất), không có ý nghĩa khi lọc/nhóm"
+                main_clauses.append(
+                    "cột hằng số (chỉ 1 giá trị duy nhất), không dùng để lọc/nhóm"
                 )
         elif is_unique and distinct_count > 1:
             is_pk_candidate = (null_count == 0) and (
@@ -361,29 +350,25 @@ def compose_maximal_profile(
                 or (data_format == "INTEGER" and not cleaned_from)
             )
             if is_pk_candidate:
-                segments.append(
-                    f"{distinct_count:,} giá trị duy nhất (ứng viên khóa chính)"
-                )
+                main_clauses.append(f"{distinct_count:,} giá trị duy nhất (khóa chính)")
             elif null_count > 0:
-                segments.append(
-                    f"{distinct_count:,} giá trị không NULL đều duy nhất (có chứa NULL)"
+                main_clauses.append(
+                    f"{distinct_count:,} giá trị không NULL đều duy nhất"
                 )
             else:
-                segments.append(
-                    f"{distinct_count:,} giá trị khác nhau (không trùng lặp)"
-                )
+                main_clauses.append(f"{distinct_count:,} giá trị duy nhất")
         elif distinct_count > 1:
             if data_format == "FIXED_CODE" or (
                 has_fk_join and data_format not in DATE_FORMATS
             ):
-                segments.append(
-                    f"{distinct_count:,} giá trị khác nhau; mã lặp lại trên nhiều dòng "
-                    "(dùng COUNT(DISTINCT ...) khi đếm)"
+                main_clauses.append(
+                    f"{distinct_count:,} giá trị khác nhau "
+                    "(mã lặp lại, dùng COUNT(DISTINCT ...))"
                 )
             else:
-                segments.append(f"{distinct_count:,} giá trị khác nhau")
+                main_clauses.append(f"{distinct_count:,} giá trị khác nhau")
 
-    # 6. Typed range bounds
+    # 2c. Typed range bounds
     if (
         not is_completely_empty
         and distinct_count > 1
@@ -398,21 +383,25 @@ def compose_maximal_profile(
             and max_v != "N/A"
             and str(min_v) != str(max_v)
         ):
-            segments.append(f"Khoảng: {_truncate_val(min_v)} → {_truncate_val(max_v)}")
+            main_clauses.append(
+                f"từ {_truncate_val(min_v)} đến {_truncate_val(max_v)}"
+            )
 
-    # 7. Sample values: full enumeration or top frequent
+    tail_clauses: list[str] = []
+
+    # 2d. Sample values: full enumeration or top frequent
     if not is_completely_empty and distinct_count > 1 and top_samples:
         if distinct_count <= MAXIMAL_ENUM_MAX_DISTINCT:
             items_str = ", ".join(
                 f"'{_truncate_val(k)}' ({int(v):,})" for k, v in top_samples.items()
             )
-            segments.append(f"Tập giá trị đầy đủ: {items_str}")
+            tail_clauses.append(f"tập giá trị đầy đủ: {items_str}")
         else:
             top_items = list(top_samples.keys())[:MAXIMAL_TOP_VALUES]
             items_str = ", ".join(f"'{_truncate_val(k)}'" for k in top_items)
-            segments.append(f"Giá trị phổ biến: {items_str}")
+            tail_clauses.append(f"giá trị phổ biến: {items_str}")
 
-    # 8. Dominant value flag (>= 90%)
+    # 2e. Dominant value flag (>= 90%)
     if not is_completely_empty and distinct_count > 1 and top_samples:
         denom = non_null_count
         if denom == 0 and distinct_count <= MAXIMAL_ENUM_MAX_DISTINCT:
@@ -422,11 +411,26 @@ def compose_maximal_profile(
             ratio = int(dom_cnt) / denom
             if ratio >= MAXIMAL_DOMINANT_RATIO:
                 pct = round(ratio * 100)
-                segments.append(
-                    f"Giá trị áp đảo: '{_truncate_val(dom_val)}' (chiếm {pct}%)"
+                tail_clauses.append(
+                    f"giá trị áp đảo: '{_truncate_val(dom_val)}' ({pct}%)"
                 )
 
-    # 9. Cross-table containment join candidates
+    stat_sentence = ", ".join(main_clauses)
+    if tail_clauses:
+        stat_sentence = f"{stat_sentence}; {'; '.join(tail_clauses)}"
+    sentences.append(_ensure_period(stat_sentence))
+
+    # 3. Unified VIEW notice
+    if table_ctx and table_ctx.is_unified_view and table_ctx.source_tables:
+        sources_str = ", ".join(table_ctx.source_tables[:5])
+        if len(table_ctx.source_tables) > 5:
+            sources_str += "..."
+        sentences.append(
+            f"Thuộc VIEW hợp nhất {len(table_ctx.source_tables)} bảng "
+            f"({sources_str}); ưu tiên truy vấn VIEW này."
+        )
+
+    # 4. Cross-table join candidates (role-only, no containment/Jaccard scores)
     if join_list:
         join_strs: list[str] = []
         for j in join_list:
@@ -436,10 +440,7 @@ def compose_maximal_profile(
             else:
                 formatted_target = f'"{j.target_col}"'
 
-            meta_parts = [
-                f"bao phủ {j.containment:.2f}",
-                f"Jaccard {j.jaccard:.2f}",
-            ]
+            meta_parts: list[str] = []
             if j.direction == "fk_to_pk" or (
                 j.direction == "peer" and j.is_target_unique
             ):
@@ -449,10 +450,13 @@ def compose_maximal_profile(
             if j.requires_date_cast:
                 meta_parts.append("so khớp ngày YYYY-MM-DD")
 
-            join_strs.append(f"{formatted_target} ({', '.join(meta_parts)})")
-        segments.append(f"Ứng viên Join: {'; '.join(join_strs)}")
+            if meta_parts:
+                join_strs.append(f"{formatted_target} ({', '.join(meta_parts)})")
+            else:
+                join_strs.append(formatted_target)
+        sentences.append(f"Join: {'; '.join(join_strs)}.")
 
-    return " | ".join(segments)
+    return " ".join(sentences)
 
 
 __all__ = [
