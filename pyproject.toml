@@ -13,6 +13,7 @@ dependencies = [
     "fastexcel>=0.22.0",
     "polars>=2.2.0",
     "rapidfuzz>=3.14.7",
+    "sqlglot>=30.38.0",
     "unidecode>=1.4.0",
     "vllm>=0.34.0",
 ]
@@ -21,6 +22,7 @@ dependencies = [
 zaic-2026-datamate = "zaic_2026_datamate:main"
 zaic-ingest = "zaic_2026_datamate.ingestion.cli:main"
 zaic-profile = "zaic_2026_datamate.profiling.cli:main"
+zaic-schema-link = "zaic_2026_datamate.schema_linking.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]

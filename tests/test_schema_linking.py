@@ -1,0 +1,910 @@
+"""Unit and integration tests for Task-Aligned Schema Linking (offline, deterministic)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from zaic_2026_datamate.constants import (
+    DATA_INSTRUCTION_SEPARATION_DIRECTIVE,
+    DEFAULT_LINKING_MAX_RETRIES,
+    DEFAULT_LINKING_MAX_TOKENS,
+    DEFAULT_LINKING_SEED,
+)
+from zaic_2026_datamate.profiling.value_indexer import HybridValueIndexer
+from zaic_2026_datamate.profiling.vector_indexer import SemanticVectorIndexer
+from zaic_2026_datamate.schema_linking.cli import build_parser
+from zaic_2026_datamate.schema_linking.context_builder import (
+    SchemaContextBuilder,
+    extract_readme_business_notes,
+    parse_case_spec,
+    select_relevant_rulebook_sections,
+)
+from zaic_2026_datamate.schema_linking.task_aligned_linker import (
+    TaskAlignedSchemaLinker,
+    task_aligned_schema_linking,
+)
+
+
+class _DeterministicEmbedder:
+    """Deterministic hashed bag-of-words embedder for offline FAISS tests."""
+
+    def __init__(self, dimension: int = 64) -> None:
+        self.dimension = dimension
+
+    def _vec(self, text: str) -> np.ndarray:
+        vec = np.zeros(self.dimension, dtype=np.float32)
+        tokens = [tok for tok in text.casefold().split() if tok]
+        if not tokens:
+            vec[0] = 1.0
+            return vec
+        for tok in tokens:
+            digest = hashlib.md5(tok.encode("utf-8")).digest()
+            bucket = int.from_bytes(digest[:4], byteorder="little") % self.dimension
+            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+            vec[bucket] += sign
+        norm = float(np.linalg.norm(vec))
+        if norm > 1e-8:
+            vec /= norm
+        else:
+            vec[0] = 1.0
+        return vec
+
+    def encode(
+        self,
+        sentences: list[str] | str,
+        batch_size: int | None = None,
+        max_length: int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, np.ndarray]:
+        _ = (batch_size, max_length, kwargs)
+        inputs = [sentences] if isinstance(sentences, str) else list(sentences)
+        if not inputs:
+            return {"dense_vecs": np.zeros((0, self.dimension), dtype=np.float32)}
+        vecs = np.vstack([self._vec(t) for t in inputs]).astype(np.float32)
+        return {"dense_vecs": vecs}
+
+
+class _StubSQLEngine:
+    """Deterministic stub LLM engine recording batched calls and returning scripted SQL."""
+
+    def __init__(self, wave_responses: list[list[str]] | None = None) -> None:
+        self.wave_responses = wave_responses or []
+        self.calls: list[dict[str, Any]] = []
+
+    def generate(
+        self,
+        prompts: Any,
+        max_tokens: int | None = None,
+        temperature: float = 0.0,
+        stop: list[str] | None = None,
+        seed: int | None = None,
+        enable_thinking: bool | None = None,
+        **kwargs: Any,
+    ) -> list[str]:
+        wave_idx = len(self.calls)
+        prompt_list = list(prompts) if isinstance(prompts, list) else [prompts]
+        self.calls.append({
+            "prompts": prompt_list,
+            "batch_size": len(prompt_list),
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stop": stop,
+            "seed": seed,
+            "enable_thinking": enable_thinking,
+            "kwargs": kwargs,
+        })
+        if wave_idx < len(self.wave_responses):
+            scripted = self.wave_responses[wave_idx]
+            if len(scripted) >= len(prompt_list):
+                return list(scripted[: len(prompt_list)])
+            return [*scripted, *(["SELECT 1;"] * (len(prompt_list) - len(scripted)))]
+        return ['SELECT T1."order_id" FROM "orders" AS T1;' for _ in prompt_list]
+
+
+def _make_col_meta(
+    table: str,
+    col: str,
+    *,
+    sqlite_type: str = "TEXT",
+    data_format: str = "STRING",
+    minimal: str = "",
+    maximal: str = "",
+    is_unique: bool = False,
+    is_free_text: bool = False,
+    samples: list[str] | None = None,
+    join_candidates: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Create a realistic ProcessedColumnMetadata dictionary for testing."""
+    vals = samples or []
+    return {
+        "minimal_profile": minimal or f'Cột "{col}" thuộc bảng "{table}".',
+        "maximal_profile": maximal or f'Cột "{col}" thuộc bảng "{table}" (chi tiết).',
+        "table_name": table,
+        "col_name": col,
+        "sqlite_type": sqlite_type,
+        "data_format": data_format,
+        "cleaned_from": None,
+        "unparsed_count": 0,
+        "is_json": False,
+        "is_fixed_length": data_format == "FIXED_CODE",
+        "is_free_text": is_free_text,
+        "min_str_len": None,
+        "max_str_len": None,
+        "null_count": 0,
+        "distinct_count": len(set(vals)) or 10,
+        "is_unique": is_unique,
+        "min_val": None,
+        "max_val": None,
+        "top_10_samples": {v: 1 for v in vals[:10]},
+        "sample_values": vals,
+        "join_candidates": join_candidates or [],
+    }
+
+
+def _build_sample_schema() -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Build a multi-table Vietnamese SMB schema with joins and a bridge table."""
+    metadata: dict[str, dict[str, Any]] = {
+        "orders.order_id": _make_col_meta(
+            "orders",
+            "order_id",
+            sqlite_type="TEXT",
+            data_format="FIXED_CODE",
+            minimal='Cột "order_id" là mã đơn hàng.',
+            is_unique=True,
+            samples=["DH001", "DH002"],
+            join_candidates=[{"target": "order_items.order_id", "containment": 1.0}],
+        ),
+        "orders.order_date": _make_col_meta(
+            "orders",
+            "order_date",
+            sqlite_type="TEXT",
+            data_format="ISO_DATE",
+            minimal='Cột "order_date" là ngày đặt đơn.',
+            samples=["2026-05-01", "2026-05-02"],
+        ),
+        "orders.status": _make_col_meta(
+            "orders",
+            "status",
+            sqlite_type="TEXT",
+            data_format="STRING",
+            minimal='Cột "status" là trạng thái đơn hàng.',
+            samples=["Hoàn thành", "Đã hủy", "Đang giao"],
+        ),
+        "orders.customer_name": _make_col_meta(
+            "orders",
+            "customer_name",
+            sqlite_type="TEXT",
+            data_format="STRING",
+            minimal='Cột "customer_name" là tên khách hàng.',
+            samples=["Nguyễn Văn An", "Trần Thị Bình"],
+        ),
+        "order_items.item_line_id": _make_col_meta(
+            "order_items",
+            "item_line_id",
+            sqlite_type="INTEGER",
+            data_format="INTEGER",
+            minimal='Cột "item_line_id" là khóa dòng chi tiết.',
+            is_unique=True,
+        ),
+        "order_items.order_id": _make_col_meta(
+            "order_items",
+            "order_id",
+            sqlite_type="TEXT",
+            data_format="FIXED_CODE",
+            minimal='Cột "order_id" liên kết đến bảng orders.',
+            samples=["DH001", "DH002"],
+            join_candidates=[{"target": "orders.order_id", "containment": 1.0}],
+        ),
+        "order_items.product_code": _make_col_meta(
+            "order_items",
+            "product_code",
+            sqlite_type="TEXT",
+            data_format="FIXED_CODE",
+            minimal='Cột "product_code" là mã sản phẩm bán.',
+            samples=["SP01", "SP02"],
+            join_candidates=[{"target": "products.product_code", "containment": 1.0}],
+        ),
+        "order_items.line_revenue": _make_col_meta(
+            "order_items",
+            "line_revenue",
+            sqlite_type="REAL",
+            data_format="REAL",
+            minimal='Cột "line_revenue" là thành tiền dòng hàng.',
+        ),
+        "products.product_code": _make_col_meta(
+            "products",
+            "product_code",
+            sqlite_type="TEXT",
+            data_format="FIXED_CODE",
+            minimal='Cột "product_code" là mã duy nhất của sản phẩm.',
+            is_unique=True,
+            samples=["SP01", "SP02"],
+        ),
+        "products.product_name": _make_col_meta(
+            "products",
+            "product_name",
+            sqlite_type="TEXT",
+            data_format="STRING",
+            minimal='Cột "product_name" là tên mặt hàng sản phẩm.',
+            samples=["Trà sữa trân châu (L)", "Cà phê sữa đá (M)"],
+        ),
+        "products.category": _make_col_meta(
+            "products",
+            "category",
+            sqlite_type="TEXT",
+            data_format="STRING",
+            minimal='Cột "category" là nhóm hàng hóa.',
+            samples=["Đồ uống giải khát", "Cà phê rang xay"],
+        ),
+    }
+
+    raw_profile: dict[str, Any] = {
+        "tables": {
+            "orders": {"row_count": 50, "is_view": False, "is_unified_view": False, "source_tables": [], "columns": {}},
+            "order_items": {"row_count": 120, "is_view": False, "is_unified_view": False, "source_tables": [], "columns": {}},
+            "products": {"row_count": 20, "is_view": False, "is_unified_view": False, "source_tables": [], "columns": {}},
+        },
+        "undocumented_joins": [
+            {
+                "col1": "order_items.order_id",
+                "col2": "orders.order_id",
+                "containment": 1.0,
+                "jaccard": 0.95,
+                "resemblance": 0.95,
+                "overlap_count": 50,
+            },
+            {
+                "col1": "order_items.product_code",
+                "col2": "products.product_code",
+                "containment": 1.0,
+                "jaccard": 0.9,
+                "resemblance": 0.9,
+                "overlap_count": 20,
+            },
+        ],
+    }
+    return metadata, raw_profile
+
+
+def _build_indexers(
+    metadata: dict[str, Any],
+    rulebook_text: str = "",
+    readme_text: str = "",
+) -> tuple[HybridValueIndexer, SemanticVectorIndexer]:
+    """Build real HybridValueIndexer and SemanticVectorIndexer backed by deterministic embedder."""
+    val_idx = HybridValueIndexer()
+    val_idx.build_index(metadata)
+
+    vec_idx = SemanticVectorIndexer(
+        model_path="stub-embedder",
+        embedder=_DeterministicEmbedder(dimension=64),
+    )
+    vec_idx.build_index(
+        processed_metadata=metadata,
+        rulebook_text=rulebook_text,
+        readme_text=readme_text,
+    )
+    return val_idx, vec_idx
+
+
+# 1. parse_case_spec tests
+
+
+def test_parse_case_spec_defaults_and_formats() -> None:
+    assert parse_case_spec(None) == ["c", "e"]
+    assert parse_case_spec("") == ["c", "e"]
+    assert parse_case_spec("   ") == ["c", "e"]
+    assert parse_case_spec("ce") == ["c", "e"]
+    assert parse_case_spec("c,e") == ["c", "e"]
+    assert parse_case_spec("abcde") == ["a", "b", "c", "d", "e"]
+    assert parse_case_spec("case_c") == ["c"]
+    assert parse_case_spec("case_c, case_e") == ["c", "e"]
+    assert parse_case_spec(["case_c", "case_e"]) == ["c", "e"]
+    assert parse_case_spec(("e", "c", "e")) == ["e", "c"]
+    assert parse_case_spec({"e", "c"}) == ["c", "e"]
+
+
+@pytest.mark.parametrize("bad_spec", ["z", "cz", "case_x", [], ["x"], "a,f"])
+def test_parse_case_spec_invalid_raises(bad_spec: Any) -> None:
+    with pytest.raises(ValueError):
+        parse_case_spec(bad_spec)
+
+
+# 2. extract_readme_business_notes tests
+
+
+def test_extract_readme_business_notes_filters_listings_and_keeps_conventions() -> None:
+    readme = """# Dữ liệu cửa hàng
+
+Sổ chi tiết bán hàng: mỗi dòng là một dòng sản phẩm, thông tin đơn lặp lại.
+
+## File
+- `orders.xlsx`
+- `products.csv`
+
+## Cột trong `orders.xlsx`
+- **order_id**: mã đơn
+- **status**: trạng thái
+
+## Columns in products.csv
+- **product_code**: code
+- **product_name**: name
+
+## Tables
+- orders
+- products
+
+## Quy ước
+- Doanh thu không tính đơn có trạng thái "Đã hủy".
+- 1 thùng = 24 lon.
+
+## Ghi chú
+- Dữ liệu cập nhật đến 31/08/2026.
+
+## Notes
+- Currency unit is VND.
+"""
+    filtered = extract_readme_business_notes(readme)
+    assert "mỗi dòng là một dòng sản phẩm" in filtered
+    assert "## Quy ước" in filtered
+    assert "1 thùng = 24 lon" in filtered
+    assert "## Ghi chú" in filtered
+    assert "## Notes" in filtered
+    assert "## File" not in filtered
+    assert "orders.xlsx" not in filtered
+    assert "## Cột trong" not in filtered
+    assert "## Columns in" not in filtered
+    assert "## Tables" not in filtered
+
+    bounded = extract_readme_business_notes(readme, max_chars=80)
+    assert len(bounded) <= 80
+
+
+def test_filtered_readme_notes_appear_in_both_case_c_and_case_e_system_messages() -> None:
+    metadata, raw_profile = _build_sample_schema()
+    val_idx, vec_idx = _build_indexers(metadata)
+    try:
+        readme = (
+            "# Dữ liệu shop\n\n"
+            "## File\n- `orders.csv`\n\n"
+            "## Cột trong `orders.csv`\n- **order_id**: mã\n\n"
+            "## Quy ước\n- Chỉ tính đơn Hoàn thành.\n"
+        )
+        builder = SchemaContextBuilder(enable_small_db_fast_path=False)
+        variants = builder.build_variants(
+            question="Tổng doanh thu của Trà sữa trân châu?",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            business_readme=readme,
+            cases="ce",
+        )
+        assert [v.case_name for v in variants] == ["case_c", "case_e"]
+        for v in variants:
+            sys_msg = v.messages[0]["content"]
+            assert "Chỉ tính đơn Hoàn thành." in sys_msg
+            assert "## File" not in sys_msg
+            assert "## Cột trong" not in sys_msg
+            assert DATA_INSTRUCTION_SEPARATION_DIRECTIVE in sys_msg
+    finally:
+        val_idx.close()
+
+
+# 3. Prefix Caching invariant & no XML/few-shot tests
+
+
+def test_prefix_caching_invariant_across_questions_and_clean_ddl_format() -> None:
+    metadata, raw_profile = _build_sample_schema()
+    val_idx, vec_idx = _build_indexers(metadata)
+    try:
+        readme = "## Quy ước\n- Luôn loại đơn đã hủy.\n"
+        builder = SchemaContextBuilder(enable_small_db_fast_path=False)
+
+        v_q1 = builder.build_variants(
+            question="Tổng doanh thu tháng 5/2026 là bao nhiêu?",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            as_of_date="2026-05-31",
+            business_readme=readme,
+            cases="ce",
+        )
+        v_q2 = builder.build_variants(
+            question="Khách hàng Nguyễn Văn An mua bao nhiêu đơn?",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            as_of_date="2026-06-15",
+            business_readme=readme,
+            cases="ce",
+        )
+
+        # Case c system prompt (including full SQLite DDL) MUST be byte-for-byte identical
+        assert v_q1[0].case_name == "case_c"
+        assert v_q2[0].case_name == "case_c"
+        assert v_q1[0].messages[0]["content"] == v_q2[0].messages[0]["content"]
+        assert "CREATE TABLE" in v_q1[0].messages[0]["content"]
+
+        # Case e system prompt is also byte-for-byte identical across questions
+        assert v_q1[1].case_name == "case_e"
+        assert v_q2[1].case_name == "case_e"
+        assert v_q1[1].messages[0]["content"] == v_q2[1].messages[0]["content"]
+        assert "CREATE TABLE" in v_q1[1].messages[1]["content"]
+
+        # Verify no XML tags or hardcoded few-shot SQL blocks
+        for variant in [*v_q1, *v_q2]:
+            for tag in ("<system>", "<database_schema>", "<user_question>", "<output>"):
+                assert tag not in variant.formatted_prompt
+    finally:
+        val_idx.close()
+
+
+# 4. as_of_date injection & rulebook lexical fallback tests
+
+
+def test_as_of_date_and_rulebook_lexical_fallback_when_column_only_vector_index() -> None:
+    metadata, raw_profile = _build_sample_schema()
+    # Column-only FAISS index (index_rulebook=False -> rulebook_text="")
+    val_idx, vec_idx = _build_indexers(metadata, rulebook_text="")
+    rulebook = """# Rulebook
+
+Mọi câu hỏi dùng as_of_date làm ngày hôm nay.
+
+## 1. Đơn hàng và doanh thu
+- Đơn tính vào doanh thu là đơn không hủy và không trả hàng.
+- Tỉ lệ đơn hủy tính trên mọi đơn đặt trong kỳ.
+
+## 2. Công nợ
+- Tuổi nợ tính từ ngày đặt hàng.
+- Đơn COD không phải khách nợ.
+
+## 3. Kho và tồn kho
+- Giá trị hàng tồn kho tính theo giá vốn đơn vị cơ bản.
+"""
+    try:
+        selected_rules = select_relevant_rulebook_sections(
+            question="Tổng công nợ và tuổi nợ của khách hàng là bao nhiêu?",
+            rulebook_text=rulebook,
+            top_k=1,
+        )
+        assert "Công nợ" in selected_rules
+        assert "Tuổi nợ" in selected_rules
+
+        # Fallback to leading section when question has zero lexical overlap
+        fallback_rules = select_relevant_rulebook_sections(
+            question="xyz123 qwerty",
+            rulebook_text=rulebook,
+            top_k=2,
+        )
+        assert "as_of_date" in fallback_rules
+
+        builder = SchemaContextBuilder(enable_small_db_fast_path=False)
+        variants = builder.build_variants(
+            question="Tỉ lệ đơn hủy trong tháng này là bao nhiêu?",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            as_of_date="2026-06-24",
+            rulebook_text=rulebook,
+            cases="ce",
+        )
+        case_c, case_e = variants
+        assert "As-of Date: 2026-06-24" in case_c.messages[1]["content"]
+        assert "As-of Date: 2026-06-24" in case_e.messages[1]["content"]
+        assert "Relevant Business Rules:" in case_e.messages[1]["content"]
+        assert "Đơn hàng và doanh thu" in case_e.messages[1]["content"]
+    finally:
+        val_idx.close()
+
+
+# 5. Small-DB Fast Path tests
+
+
+def test_small_db_fast_path_collapses_ce_and_respects_threshold() -> None:
+    metadata, raw_profile = _build_sample_schema()  # 11 columns total
+    val_idx, vec_idx = _build_indexers(metadata)
+    try:
+        # 11 <= 25 -> collapses ("c", "e") to single case_e with full_schema + maximal_profile
+        small_builder = SchemaContextBuilder(
+            small_db_max_cols=25,
+            enable_small_db_fast_path=True,
+        )
+        fast_variants = small_builder.build_variants(
+            question="Doanh thu của 'Trà sữa trân châu (L)' là bao nhiêu?",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            cases="ce",
+        )
+        assert len(fast_variants) == 1
+        assert fast_variants[0].case_name == "case_e"
+        assert fast_variants[0].profile_type == "maximal_profile"
+        assert fast_variants[0].schema_cols == set(metadata.keys())
+        assert fast_variants[0].extra_metadata.get("small_db_fast_path") is True
+        assert any(
+            g["canonical_value"] == "Trà sữa trân châu (L)"
+            for g in fast_variants[0].grounded_literals
+        )
+
+        # 11 > 5 -> keeps both case_c and case_e
+        large_builder = SchemaContextBuilder(
+            small_db_max_cols=5,
+            enable_small_db_fast_path=True,
+        )
+        two_variants = large_builder.build_variants(
+            question="Doanh thu là bao nhiêu?",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            cases="ce",
+        )
+        assert [v.case_name for v in two_variants] == ["case_c", "case_e"]
+        assert all(not v.extra_metadata.get("small_db_fast_path") for v in two_variants)
+    finally:
+        val_idx.close()
+
+
+# 6. Unified view preference tests
+
+
+def test_unified_view_preference_hides_constituent_source_tables() -> None:
+    metadata: dict[str, dict[str, Any]] = {
+        "sales_all.order_id": _make_col_meta(
+            "sales_all", "order_id", data_format="FIXED_CODE", samples=["HD01"]
+        ),
+        "sales_all.product_name": _make_col_meta(
+            "sales_all", "product_name", samples=["Bánh mì thịt"]
+        ),
+        "sales_2025.order_id": _make_col_meta(
+            "sales_2025", "order_id", data_format="FIXED_CODE", samples=["HD01"]
+        ),
+        "sales_2025.product_name": _make_col_meta(
+            "sales_2025", "product_name", samples=["Bánh mì thịt"]
+        ),
+        "sales_2026.order_id": _make_col_meta(
+            "sales_2026", "order_id", data_format="FIXED_CODE", samples=["HD02"]
+        ),
+        "sales_2026.product_name": _make_col_meta(
+            "sales_2026", "product_name", samples=["Bánh mì thịt"]
+        ),
+    }
+    raw_profile: dict[str, Any] = {
+        "tables": {
+            "sales_all": {
+                "row_count": 200,
+                "is_view": True,
+                "is_unified_view": True,
+                "source_tables": ["sales_2025", "sales_2026"],
+                "columns": {},
+            },
+            "sales_2025": {
+                "row_count": 100,
+                "is_view": False,
+                "is_unified_view": False,
+                "source_tables": [],
+                "columns": {},
+            },
+            "sales_2026": {
+                "row_count": 100,
+                "is_view": False,
+                "is_unified_view": False,
+                "source_tables": [],
+                "columns": {},
+            },
+        },
+        "undocumented_joins": [],
+    }
+    val_idx, vec_idx = _build_indexers(metadata)
+    try:
+        builder = SchemaContextBuilder(prefer_unified_views=True)
+        all_cols = builder.get_all_tables_and_columns(metadata, raw_profile=raw_profile)
+        assert all_cols == {"sales_all.order_id", "sales_all.product_name"}
+
+        focused = builder.retrieve_focused_context(
+            question="Bán bao nhiêu 'Bánh mì thịt'?",
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            processed_metadata=metadata,
+            raw_profile=raw_profile,
+        )
+        assert all(not c.startswith(("sales_2025.", "sales_2026.")) for c in focused.focused_cols)
+        assert "sales_all.product_name" in focused.focused_cols
+
+        all_cols_unfiltered = builder.get_all_tables_and_columns(
+            metadata,
+            raw_profile=raw_profile,
+            prefer_unified_views=False,
+        )
+        assert "sales_2025.order_id" in all_cols_unfiltered
+        assert "sales_2026.order_id" in all_cols_unfiltered
+    finally:
+        val_idx.close()
+
+
+# 7. TaskAlignedSchemaLinker tests
+
+
+def test_linker_column_and_value_canonical_mismatch_retries_and_deterministic_kwargs() -> None:
+    metadata, raw_profile = _build_sample_schema()
+    val_idx, vec_idx = _build_indexers(metadata)
+    try:
+        # Wave 0:
+        #   - Q1 (column mismatch): filters on orders.customer_name = 'Đồ uống giải khát'
+        #     (actual DB column is products.category!)
+        #   - Q2 (value canonical mismatch): filters on products.product_name = 'Tra sua tran chau L'
+        #     (right column, but missing Vietnamese accents / parentheses vs 'Trà sữa trân châu (L)'!)
+        # Wave 1 (single batched retry wave for both questions):
+        #   - Q1 revised SQL uses products.category = 'Đồ uống giải khát'
+        #   - Q2 revised SQL uses products.product_name = 'Trà sữa trân châu (L)'
+        stub_llm = _StubSQLEngine(
+            wave_responses=[
+                [
+                    'SELECT T1."order_id" FROM "orders" AS T1 WHERE T1."customer_name" = \'Đồ uống giải khát\';',
+                    'SELECT T1."product_code" FROM "products" AS T1 WHERE T1."product_name" = \'Tra sua tran chau L\';',
+                ],
+                [
+                    'SELECT T1."product_code" FROM "products" AS T1 WHERE T1."category" = \'Đồ uống giải khát\';',
+                    'SELECT T1."product_code" FROM "products" AS T1 WHERE T1."product_name" = \'Trà sữa trân châu (L)\';',
+                ],
+            ]
+        )
+        builder = SchemaContextBuilder(small_db_max_cols=25, enable_small_db_fast_path=True)
+        linker = TaskAlignedSchemaLinker(
+            llm_engine=stub_llm,
+            context_builder=builder,
+            max_retries=1,
+            seed=DEFAULT_LINKING_SEED,
+        )
+
+        results = linker.link_batch(
+            [
+                {"id": "q1", "question": "Sản phẩm nhóm Đồ uống giải khát?", "as_of_date": "2026-06-01"},
+                {"id": "q2", "question": "Mã của Trà sữa trân châu L?", "as_of_date": "2026-06-01"},
+            ],
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            cases="ce",
+        )
+
+        # Exactly 2 batched LLM calls: Wave 0 (size 2) + Wave 1 retry (size 2)
+        assert len(stub_llm.calls) == 2
+        assert stub_llm.calls[0]["batch_size"] == 2
+        assert stub_llm.calls[1]["batch_size"] == 2
+
+        # Verify deterministic decoding kwargs on every wave
+        for call in stub_llm.calls:
+            assert call["temperature"] == 0.0
+            assert call["seed"] == DEFAULT_LINKING_SEED
+            assert call["enable_thinking"] is False
+            assert call["max_tokens"] == DEFAULT_LINKING_MAX_TOKENS
+
+        # Verify retry prompts contain canonical DB value hints
+        retry_q1_user = stub_llm.calls[1]["prompts"][0][1]["content"]
+        retry_q2_user = stub_llm.calls[1]["prompts"][1][1]["content"]
+        assert "products.category" in retry_q1_user
+        assert "Đồ uống giải khát" in retry_q1_user
+        assert "Trà sữa trân châu (L)" in retry_q2_user
+
+        # Verify consolidated results
+        assert results[0].total_retries == 1
+        assert results[0].llm_calls == 2
+        assert results[0].small_db_fast_path is True
+        assert "products.category" in results[0].canonical_schema
+
+        assert results[1].total_retries == 1
+        assert results[1].llm_calls == 2
+        assert "products.product_name" in results[1].canonical_schema
+        assert any(
+            g["canonical_value"] == "Trà sữa trân châu (L)"
+            for g in results[1].grounded_literals
+        )
+
+        # Verify max_retries=0 prevents retry wave
+        no_retry_llm = _StubSQLEngine(
+            wave_responses=[
+                [
+                    'SELECT T1."order_id" FROM "orders" AS T1 WHERE T1."customer_name" = \'Đồ uống giải khát\';',
+                ]
+            ]
+        )
+        no_retry_linker = TaskAlignedSchemaLinker(
+            llm_engine=no_retry_llm,
+            context_builder=builder,
+            max_retries=0,
+        )
+        res_no_retry = no_retry_linker.link_schema(
+            question="Nhóm Đồ uống giải khát?",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+        )
+        assert len(no_retry_llm.calls) == 1
+        assert res_no_retry.total_retries == 0
+        assert res_no_retry.llm_calls == 1
+    finally:
+        val_idx.close()
+
+
+def test_preserve_linking_keys_bridge_table_closure_and_metadata_first() -> None:
+    metadata, raw_profile = _build_sample_schema()
+    # Add an extra non-unique non-key column that should NOT be preserved via hardcoded names
+    metadata["orders.sohoadon_note"] = _make_col_meta(
+        "orders",
+        "sohoadon_note",
+        sqlite_type="TEXT",
+        data_format="STRING",
+        is_unique=False,
+    )
+    metadata["orders.sohoadon"] = _make_col_meta(
+        "orders",
+        "sohoadon",
+        sqlite_type="TEXT",
+        data_format="STRING",
+        is_unique=False,
+    )
+    # Add a unique business identifier column whose name doesn't contain id/code
+    metadata["products.sku_barcode"] = _make_col_meta(
+        "products",
+        "sku_barcode",
+        sqlite_type="TEXT",
+        data_format="STRING",
+        is_unique=True,
+    )
+    # Add a unique REAL measure that must NOT be treated as a key
+    metadata["products.unit_price"] = _make_col_meta(
+        "products",
+        "unit_price",
+        sqlite_type="REAL",
+        data_format="REAL",
+        is_unique=True,
+    )
+
+    linker = TaskAlignedSchemaLinker(llm_engine=_StubSQLEngine())
+
+    # Only 'orders.order_date' and 'products.product_name' are referenced:
+    # 'orders' and 'products' are disconnected unless bridged via 1-hop 'order_items'!
+    preserved = linker.preserve_linking_keys(
+        linked_fields={"orders.order_date", "products.product_name"},
+        raw_profile=raw_profile,
+        processed_metadata=metadata,
+    )
+
+    # 1-hop bridge table 'order_items' and its join keys MUST be added!
+    assert "order_items.order_id" in preserved
+    assert "orders.order_id" in preserved
+    assert "order_items.product_code" in preserved
+    assert "products.product_code" in preserved
+    assert "order_items.item_line_id" in preserved
+
+    # Metadata-first unique STRING key preserved; REAL unique column excluded
+    assert "products.sku_barcode" in preserved
+    assert "products.unit_price" not in preserved
+
+    # Non-unique dataset-specific column name is NOT hardcoded
+    assert "orders.sohoadon" not in preserved
+    assert "orders.sohoadon_note" not in preserved
+
+
+def test_atomic_cache_persistence_profiling_result_and_sql_gen_format(
+    tmp_path: Path,
+) -> None:
+    metadata, raw_profile = _build_sample_schema()
+    val_idx, vec_idx = _build_indexers(metadata)
+    try:
+        stub_llm = _StubSQLEngine(
+            wave_responses=[
+                [
+                    (
+                        'SELECT SUM(T2."line_revenue") FROM "orders" AS T1 '
+                        'JOIN "order_items" AS T2 ON T1."order_id" = T2."order_id" '
+                        'JOIN "products" AS T3 ON T2."product_code" = T3."product_code" '
+                        "WHERE T3.\"product_name\" = 'Trà sữa trân châu (L)';"
+                    )
+                ]
+            ]
+        )
+        profiling_result = {
+            "metadata": metadata,
+            "raw_profile": raw_profile,
+            "value_indexer": val_idx,
+            "vector_indexer": vec_idx,
+            "db_path": None,
+            "cache_dir": tmp_path,
+            "from_cache": True,
+        }
+        linker = TaskAlignedSchemaLinker(llm_engine=stub_llm, max_retries=1)
+        result = linker.link_schema(
+            question="Doanh thu 'Trà sữa trân châu (L)'?",
+            profiling_result=profiling_result,
+            as_of_date="2026-06-10",
+            cache_dir=tmp_path,
+            question_id="q_test_01",
+        )
+
+        # Atomic cache files written and valid JSON
+        latest_file = tmp_path / "schema_linking_result.json"
+        qid_file = tmp_path / "schema_linking_result_q_test_01.json"
+        assert latest_file.is_file()
+        assert qid_file.is_file()
+
+        loaded = json.loads(qid_file.read_text(encoding="utf-8"))
+        assert loaded["question_id"] == "q_test_01"
+        assert loaded["as_of_date"] == "2026-06-10"
+        assert loaded["llm_calls"] == 1
+        assert loaded["small_db_fast_path"] is True
+        assert "order_items.line_revenue" in loaded["canonical_schema"]
+
+        # format_for_sql_generation forwards grounded_literals into -- Grounded Values:
+        ddl_for_sql = result.format_for_sql_generation(metadata, raw_profile=raw_profile)
+        assert "CREATE TABLE" in ddl_for_sql
+        assert "-- Grounded Values:" in ddl_for_sql
+        grounded_section = ddl_for_sql.split("-- Grounded Values:", 1)[1]
+        assert "Trà sữa trân châu (L)" in grounded_section
+        assert '"products"."product_name"' in grounded_section
+
+        # Functional wrapper returns quoted schema set
+        quoted_set = task_aligned_schema_linking(
+            question="Doanh thu 'Trà sữa trân châu (L)'?",
+            llm_engine=_StubSQLEngine(
+                wave_responses=[['SELECT T1."order_id" FROM "orders" AS T1;']]
+            ),
+            profiling_result=profiling_result,
+        )
+        assert 'orders."order_id"' in quoted_set
+    finally:
+        val_idx.close()
+
+
+def test_cli_parser_defaults_and_no_mock_classes_in_production_modules() -> None:
+    """Verify CLI defaults, absence of mock classes/--mock flag, and sorted __all__ exports."""
+    import zaic_2026_datamate.constants as const_mod
+    import zaic_2026_datamate.schema_linking as sl_pkg
+    import zaic_2026_datamate.schema_linking.ast_parser as ast_mod
+    import zaic_2026_datamate.schema_linking.cli as cli_mod
+    import zaic_2026_datamate.schema_linking.context_builder as cb_mod
+    import zaic_2026_datamate.schema_linking.ddl_formatter as ddl_mod
+    import zaic_2026_datamate.schema_linking.post_processor as pp_mod
+    import zaic_2026_datamate.schema_linking.task_aligned_linker as linker_mod
+
+    for mod in (sl_pkg, ast_mod, cli_mod, cb_mod, ddl_mod, pp_mod, linker_mod):
+        for attr in dir(mod):
+            assert "mock" not in attr.lower(), (
+                f"Unexpected mock symbol {attr} in {mod.__name__}"
+            )
+
+    assert const_mod.__all__ == sorted(const_mod.__all__)
+    assert sl_pkg.__all__ == sorted(sl_pkg.__all__)
+    assert ast_mod.__all__ == sorted(ast_mod.__all__)
+    assert cb_mod.__all__ == sorted(cb_mod.__all__)
+    assert ddl_mod.__all__ == sorted(ddl_mod.__all__)
+    assert pp_mod.__all__ == sorted(pp_mod.__all__)
+    assert linker_mod.__all__ == sorted(linker_mod.__all__)
+
+    parser = build_parser()
+    all_flags = {opt for action in parser._actions for opt in action.option_strings}
+    assert "--mock" not in all_flags
+
+    args = parser.parse_args(["--biz-id", "biz_101"])
+    assert args.split == "train"
+    assert args.biz_id == "biz_101"
+    assert args.cases == "ce"
+    assert args.num_questions == 1
+    assert args.max_retries == DEFAULT_LINKING_MAX_RETRIES
+    assert args.seed == DEFAULT_LINKING_SEED
+    assert args.no_small_db_fast_path is False
+    assert args.local is False
