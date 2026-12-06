@@ -32,6 +32,7 @@ from zaic_2026_datamate.constants import (
     DEFAULT_SUMMARY_LLM_MAX_LENGTH,
     DEFAULT_SUMMARY_MAX_SAMPLE_CHARS,
     DEFAULT_SUMMARY_MAX_TOKENS,
+    DEFAULT_SUMMARY_MODEL,
     MINIMAL_PROFILE_SYSTEM_PROMPT,
     MINIMAL_PROFILE_USER_PROMPT,
 )
@@ -221,7 +222,7 @@ class VLLMEngine:
 
     def __init__(
         self,
-        model: str = DEFAULT_PROD_MODEL,
+        model: str | None = None,
         mode: EngineMode = "summarize",
         gpu_memory_utilization: float = DEFAULT_PROD_GPU_UTIL,
         max_model_len: int | None = None,
@@ -235,7 +236,8 @@ class VLLMEngine:
         """Initialize vLLM engine with mode-isolated context length and reasoning settings.
 
         Args:
-            model: Model identifier or local path.
+            model: Optional model identifier or local path. Defaults to DEFAULT_SUMMARY_MODEL
+                when mode='summarize' and DEFAULT_PROD_MODEL when mode='sql_gen'.
             mode: Engine operating mode ('summarize' disables ReasoningConfig and defaults
                 max_model_len to 8192; 'sql_gen' attaches JSON-SQL ReasoningConfig and defaults
                 max_model_len to 16384).
@@ -251,6 +253,15 @@ class VLLMEngine:
         from vllm import LLM
 
         validated_mode = _validate_mode(mode)
+        resolved_model = (
+            model
+            if model is not None
+            else (
+                DEFAULT_SUMMARY_MODEL
+                if validated_mode == "summarize"
+                else DEFAULT_PROD_MODEL
+            )
+        )
         resolved_max_len = (
             max_model_len
             if max_model_len is not None
@@ -261,7 +272,7 @@ class VLLMEngine:
             )
         )
 
-        self.model_name = model
+        self.model_name = resolved_model
         self.mode: EngineMode = validated_mode
         self.gpu_memory_utilization = gpu_memory_utilization
         self.max_model_len = resolved_max_len
@@ -283,7 +294,7 @@ class VLLMEngine:
         self.reasoning_config = resolved_reasoning_config
 
         llm_kwargs: dict[str, Any] = {
-            "model": model,
+            "model": resolved_model,
             "gpu_memory_utilization": gpu_memory_utilization,
             "max_model_len": resolved_max_len,
             "tensor_parallel_size": tensor_parallel_size,
@@ -427,13 +438,21 @@ def create_engine(
 ) -> VLLMEngine:
     """Create a mode-configured VLLMEngine for local or production environments.
 
-    - Default production: Qwen/Qwen3.5-9B, gpu_memory_utilization=0.70.
-    - Local mode (local=True): Qwen/Qwen3-1.7B, gpu_memory_utilization=0.75.
-    - Mode 'summarize' (default): max_model_len=8192, no ReasoningConfig, non-thinking chat.
-    - Mode 'sql_gen': max_model_len=16384, JSON-SQL ReasoningConfig enabled.
+    - Mode 'summarize' (default): DEFAULT_SUMMARY_MODEL (Qwen/Qwen3-1.7B), max_model_len=8192,
+      no ReasoningConfig, non-thinking chat.
+    - Mode 'sql_gen': DEFAULT_PROD_MODEL (Qwen/Qwen3.5-9B) in production or DEFAULT_LOCAL_MODEL
+      (Qwen/Qwen3-1.7B) when local=True, max_model_len=16384, JSON-SQL ReasoningConfig enabled.
+    - Local mode (local=True): always uses DEFAULT_LOCAL_MODEL and DEFAULT_LOCAL_GPU_UTIL.
     """
     validated_mode = _validate_mode(mode)
-    resolved_model = model or (DEFAULT_LOCAL_MODEL if local else DEFAULT_PROD_MODEL)
+    if model is not None:
+        resolved_model = model
+    elif local:
+        resolved_model = DEFAULT_LOCAL_MODEL
+    elif validated_mode == "summarize":
+        resolved_model = DEFAULT_SUMMARY_MODEL
+    else:
+        resolved_model = DEFAULT_PROD_MODEL
     resolved_gpu_util = (
         gpu_memory_utilization
         if gpu_memory_utilization is not None

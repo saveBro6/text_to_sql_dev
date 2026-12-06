@@ -9,6 +9,7 @@ from zaic_2026_datamate.constants import (
     DEFAULT_EMBED_MODEL_PATH,
     DEFAULT_LOCAL_MODEL,
     DEFAULT_PROFILE_CACHE_DIR,
+    DEFAULT_SUMMARY_MODEL,
 )
 from zaic_2026_datamate.profiling.profile_manager import profile_split
 
@@ -52,13 +53,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--local",
         action="store_true",
-        help=f"Use local LLM model ({DEFAULT_LOCAL_MODEL}) instead of production model.",
+        help=f"Use local GPU profile with {DEFAULT_LOCAL_MODEL}.",
     )
     parser.add_argument(
         "--model",
         type=str,
         default=None,
-        help="Custom LLM model path or HuggingFace repo ID.",
+        help=(
+            f"Custom LLM model path or HuggingFace repo ID "
+            f"(default: {DEFAULT_SUMMARY_MODEL})."
+        ),
     )
     parser.add_argument(
         "--vector-model-path",

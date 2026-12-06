@@ -27,6 +27,7 @@ from zaic_2026_datamate.constants import (
     DEFAULT_SUMMARY_LLM_MAX_LENGTH,
     DEFAULT_SUMMARY_MAX_SAMPLE_CHARS,
     DEFAULT_SUMMARY_MAX_TOKENS,
+    DEFAULT_SUMMARY_MODEL,
     MINIMAL_PROFILE_SYSTEM_PROMPT,
 )
 from zaic_2026_datamate.profiling.profile_summarizer import (
@@ -277,13 +278,30 @@ def test_create_engine_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_llm_cls = MagicMock(return_value=MagicMock())
     monkeypatch.setattr(vllm, "LLM", fake_llm_cls)
 
+    # Prod/Colab summarize -> DEFAULT_SUMMARY_MODEL (Qwen3-1.7B) with prod GPU util
     prod_sum = create_engine()
-    assert prod_sum.model_name == DEFAULT_PROD_MODEL
+    assert prod_sum.model_name == DEFAULT_SUMMARY_MODEL
     assert prod_sum.gpu_memory_utilization == DEFAULT_PROD_GPU_UTIL
     assert prod_sum.mode == "summarize"
     assert prod_sum.max_model_len == DEFAULT_SUMMARY_LLM_MAX_LENGTH
     assert prod_sum.reasoning_config is None
 
+    # Prod/Colab sql_gen -> DEFAULT_PROD_MODEL (Qwen3.5-9B)
+    prod_sql = create_engine(mode="sql_gen")
+    assert prod_sql.model_name == DEFAULT_PROD_MODEL
+    assert prod_sql.gpu_memory_utilization == DEFAULT_PROD_GPU_UTIL
+    assert prod_sql.mode == "sql_gen"
+    assert prod_sql.max_model_len == DEFAULT_SQL_LLM_MAX_LENGTH
+    assert prod_sql.reasoning_config is not None
+
+    # Local summarize -> DEFAULT_LOCAL_MODEL (Qwen3-1.7B) with local GPU util
+    local_sum = create_engine(local=True, mode="summarize")
+    assert local_sum.model_name == DEFAULT_LOCAL_MODEL
+    assert local_sum.gpu_memory_utilization == DEFAULT_LOCAL_GPU_UTIL
+    assert local_sum.mode == "summarize"
+    assert local_sum.reasoning_config is None
+
+    # Local sql_gen -> DEFAULT_LOCAL_MODEL (Qwen3-1.7B) with local GPU util + ReasoningConfig
     local_sql = create_engine(local=True, mode="sql_gen", quantize="fp8")
     assert local_sql.model_name == DEFAULT_LOCAL_MODEL
     assert local_sql.gpu_memory_utilization == DEFAULT_LOCAL_GPU_UTIL
@@ -291,6 +309,14 @@ def test_create_engine_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     assert local_sql.max_model_len == DEFAULT_SQL_LLM_MAX_LENGTH
     assert local_sql.quantization == "fp8"
     assert local_sql.reasoning_config is not None
+
+    # Explicit model override always wins
+    custom_eng = create_engine(local=True, mode="summarize", model="/app/models/custom")
+    assert custom_eng.model_name == "/app/models/custom"
+
+    # Direct VLLMEngine defaults match mode
+    assert VLLMEngine(mode="summarize").model_name == DEFAULT_SUMMARY_MODEL
+    assert VLLMEngine(mode="sql_gen").model_name == DEFAULT_PROD_MODEL
 
 
 def test_business_readme_contract_and_prefix_cache_stability(tmp_path: Path) -> None:
