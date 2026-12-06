@@ -8,8 +8,11 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "datasketch>=2.0.0",
     "fastexcel>=0.22.0",
     "polars>=2.2.0",
+    "rapidfuzz>=3.14.7",
+    "unidecode>=1.4.0",
 ]
 
 [project.scripts]
