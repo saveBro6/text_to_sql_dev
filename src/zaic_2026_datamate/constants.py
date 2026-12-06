@@ -146,7 +146,6 @@ DATE_FORMATS: frozenset[str] = frozenset({"ISO_DATE", "ISO_DATETIME"})
 # Maximal profile composition defaults
 MAXIMAL_ENUM_MAX_DISTINCT: int = 10
 MAXIMAL_TOP_VALUES: int = 10
-MAXIMAL_DOMINANT_RATIO: float = 0.90
 MAXIMAL_MAX_JOINS_PER_COLUMN: int = 3
 MAXIMAL_MAX_VALUE_CHARS: int = 40
 RANGE_ELIGIBLE_FORMATS: frozenset[str] = frozenset({
@@ -170,9 +169,14 @@ DEFAULT_SUMMARY_MAX_TOKENS: int = 160
 DEFAULT_SUMMARY_MAX_SAMPLE_CHARS: int = 100
 DEFAULT_MAX_README_CHARS: int = 12000
 DEFAULT_CALENDAR_README: str = (
-    "Bảng tra cứu lịch chuẩn cấp split dùng chung cho các doanh nghiệp, "
-    "ánh xạ ngày Dương lịch (ISO YYYY-MM-DD) sang thứ trong tuần, ngày/tháng/năm Âm lịch, "
-    "cờ tháng nhuận và tên ngày lễ tại Việt Nam."
+    "Bảng lịch tra cứu dùng chung tại Việt Nam:\n"
+    "- date: ngày Dương lịch\n"
+    "- weekday: thứ trong tuần (1 là thứ Hai đến 7 là Chủ nhật)\n"
+    "- lunar_day: ngày Âm lịch\n"
+    "- lunar_month: tháng Âm lịch\n"
+    "- lunar_year: năm Âm lịch\n"
+    "- lunar_leap: cờ đánh dấu tháng nhuận Âm lịch (1 là tháng nhuận, 0 là tháng thường)\n"
+    "- holiday: tên ngày lễ, Tết tại Việt Nam"
 )
 
 MINIMAL_PROFILE_SYSTEM_PROMPT: str = """Bạn là chuyên gia phân tích dữ liệu cho các cơ sở dữ liệu doanh nghiệp vừa và nhỏ (SMB) tại Việt Nam.
@@ -247,7 +251,6 @@ __all__ = [
     "FIXED_NUMERIC_CODE_MIN_LEN",
     "ISO_DATETIME_REGEX",
     "ISO_DATE_REGEX",
-    "MAXIMAL_DOMINANT_RATIO",
     "MAXIMAL_ENUM_MAX_DISTINCT",
     "MAXIMAL_MAX_JOINS_PER_COLUMN",
     "MAXIMAL_MAX_VALUE_CHARS",

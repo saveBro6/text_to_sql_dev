@@ -166,7 +166,8 @@ def test_cleaned_formats_provenance_and_ranges() -> None:
     )
     assert "Định dạng ISO_DATE (YYYY-MM-DD)" in date_res
     assert "đã chuẩn hóa từ" not in date_res
-    assert "chứa 10/1,000 NULL (1.0%), gồm 2 lỗi định dạng" in date_res
+    assert "có NULL (1.0%, gồm 2 lỗi định dạng)" in date_res
+    assert "10/1,000" not in date_res
     assert "từ 2025-01-01 đến 2026-08-24" in date_res
 
     # 4. FREE_TEXT and JSON_STRING do not emit range bounds
@@ -230,7 +231,8 @@ def test_primary_key_and_unique_with_nulls_semantics() -> None:
         table_ctx=TableContext("Products", 250, False, False, ()),
     )
     assert "Định dạng FIXED_CODE (6 ký tự)" in pk_res
-    assert "không NULL (250 dòng)" in pk_res
+    assert "không NULL," in pk_res
+    assert "250 dòng" not in pk_res
     assert "250 giá trị duy nhất (khóa chính)" in pk_res
     assert "từ SP0001 đến SP0250" in pk_res
 
@@ -358,8 +360,8 @@ def test_repeated_identifier_structural_guidance() -> None:
     assert "mã lặp lại, dùng COUNT(DISTINCT ...)" in fk_res
 
 
-def test_full_enumeration_frequent_and_dominant_ratio() -> None:
-    """Verify distinct <= 10 full enum, > 10 top-10 without counts, and unsorted dominant check."""
+def test_full_enumeration_and_frequent_values() -> None:
+    """Verify distinct <= 10 omits counts/range/dominant flag and > 10 lists top-10 values."""
     enum_res = compose_maximal_profile(
         minimal_profile="Trạng thái đơn hàng.",
         table_name="Orders",
@@ -369,29 +371,34 @@ def test_full_enumeration_frequent_and_dominant_ratio() -> None:
             "distinct_count": 3,
             "is_unique": False,
             "data_format": "STRING",
-            # Deliberately unsorted to verify max()-based dominant selection
             "top_10_samples": {"Huy": 40, "Xong": 950, "Dang_giao": 10},
         },
         table_ctx=TableContext("Orders", 1000, False, False, ()),
     )
-    assert "tập giá trị đầy đủ: 'Huy' (40), 'Xong' (950), 'Dang_giao' (10)" in enum_res
-    assert "giá trị áp đảo: 'Xong' (95%)" in enum_res
+    assert "tập giá trị đầy đủ: 'Huy', 'Xong', 'Dang_giao'" in enum_res
+    assert "(40)" not in enum_res
+    assert "(950)" not in enum_res
+    assert "giá trị áp đảo" not in enum_res
 
-    # table_ctx=None still detects dominant value on full enums
-    no_ctx_res = compose_maximal_profile(
-        minimal_profile="Trạng thái.",
-        table_name="Orders",
-        col_name="trang_thai",
+    # Low-cardinality INTEGER with full enum omits redundant min-max range
+    weekday_res = compose_maximal_profile(
+        minimal_profile="Thứ trong tuần.",
+        table_name="calendar",
+        col_name="weekday",
         col_stats={
             "null_count": 0,
-            "distinct_count": 2,
+            "distinct_count": 7,
             "is_unique": False,
-            "data_format": "STRING",
-            "top_10_samples": {"A": 92, "B": 8},
+            "data_format": "INTEGER",
+            "min_val": "1",
+            "max_val": "7",
+            "top_10_samples": {str(i): 209 for i in range(1, 8)},
         },
-        table_ctx=None,
+        table_ctx=TableContext("calendar", 1461, False, False, ()),
     )
-    assert "giá trị áp đảo: 'A' (92%)" in no_ctx_res
+    assert "tập giá trị đầy đủ: '1', '2', '3', '4', '5', '6', '7'" in weekday_res
+    assert "từ 1 đến 7" not in weekday_res
+    assert "(209)" not in weekday_res
 
     freq_res = compose_maximal_profile(
         minimal_profile="Đơn vị tính.",

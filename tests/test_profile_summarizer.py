@@ -484,12 +484,14 @@ def test_summarizer_e2e_with_raw_profiler_and_calendar(tmp_path: Path) -> None:
     assert gia_von["cleaned_from"] == "CURRENCY"
     assert "Định dạng INTEGER" in gia_von["maximal_profile"]
     assert "đã chuẩn hóa từ" not in gia_von["maximal_profile"]
-    assert "từ 4500 đến 16000" in gia_von["maximal_profile"]
+    assert "tập giá trị đầy đủ:" in gia_von["maximal_profile"]
+    assert "từ 4500 đến 16000" not in gia_von["maximal_profile"]
 
     ngay_ban = processed["BanHang.ngay_ban"]
     assert ngay_ban["data_format"] == "ISO_DATE"
     assert ngay_ban["cleaned_from"] == "SLASH_DATE"
-    assert "từ 2025-05-01 đến 2025-05-03" in ngay_ban["maximal_profile"]
+    assert "tập giá trị đầy đủ:" in ngay_ban["maximal_profile"]
+    assert "từ 2025-05-01 đến 2025-05-03" not in ngay_ban["maximal_profile"]
 
     # Containment FK -> PK join discovered and reflected in both metadata and maximal_profile
     bh_ma_sp = processed["BanHang.ma_sp"]

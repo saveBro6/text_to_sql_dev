@@ -12,7 +12,6 @@ from typing import Any, Literal
 
 from zaic_2026_datamate.constants import (
     DATE_FORMATS,
-    MAXIMAL_DOMINANT_RATIO,
     MAXIMAL_ENUM_MAX_DISTINCT,
     MAXIMAL_MAX_JOINS_PER_COLUMN,
     MAXIMAL_MAX_VALUE_CHARS,
@@ -266,8 +265,8 @@ def compose_maximal_profile(
 
     Sentences are combined in a canonical order:
       1. Minimal semantic summary (lead-in)
-      2. Compact statistical sentence (format, NULLs, cardinality/key role, range,
-         enumeration/common values, and dominant value flag)
+      2. Compact statistical sentence (format, NULLs, cardinality/key role,
+         range for high-cardinality columns, and full enum or top values)
       3. Optional structural sentences (unified VIEW notice and cross-table joins)
     """
     _ = (table_name, col_name)
@@ -303,13 +302,15 @@ def compose_maximal_profile(
             main_clauses.append("cột rỗng 100%, không sử dụng")
     elif total_rows > 0:
         if null_count == 0:
-            main_clauses.append(f"không NULL ({total_rows:,} dòng)")
+            main_clauses.append("không NULL")
         else:
             pct = (null_count / total_rows) * 100
-            null_seg = f"chứa {null_count:,}/{total_rows:,} NULL ({pct:.1f}%)"
             if unparsed_count > 0:
-                null_seg += f", gồm {unparsed_count:,} lỗi định dạng"
-            main_clauses.append(null_seg)
+                main_clauses.append(
+                    f"có NULL ({pct:.1f}%, gồm {unparsed_count:,} lỗi định dạng)"
+                )
+            else:
+                main_clauses.append(f"có NULL ({pct:.1f}%)")
     elif unparsed_count > 0:
         main_clauses.append(
             f"gồm {unparsed_count:,} giá trị lỗi định dạng đã chuyển NULL"
@@ -368,10 +369,16 @@ def compose_maximal_profile(
             else:
                 main_clauses.append(f"{distinct_count:,} giá trị khác nhau")
 
-    # 2c. Typed range bounds
+    # 2c. Typed range bounds (omitted when full enumeration already lists all values)
+    has_full_enum = bool(
+        not is_completely_empty
+        and 1 < distinct_count <= MAXIMAL_ENUM_MAX_DISTINCT
+        and top_samples
+    )
     if (
         not is_completely_empty
         and distinct_count > 1
+        and not has_full_enum
         and data_format in RANGE_ELIGIBLE_FORMATS
     ):
         min_v = col_stats.get("min_val")
@@ -389,31 +396,15 @@ def compose_maximal_profile(
 
     tail_clauses: list[str] = []
 
-    # 2d. Sample values: full enumeration or top frequent
+    # 2d. Sample values: full enumeration (literals only) or top frequent
     if not is_completely_empty and distinct_count > 1 and top_samples:
         if distinct_count <= MAXIMAL_ENUM_MAX_DISTINCT:
-            items_str = ", ".join(
-                f"'{_truncate_val(k)}' ({int(v):,})" for k, v in top_samples.items()
-            )
+            items_str = ", ".join(f"'{_truncate_val(k)}'" for k in top_samples)
             tail_clauses.append(f"tập giá trị đầy đủ: {items_str}")
         else:
             top_items = list(top_samples.keys())[:MAXIMAL_TOP_VALUES]
             items_str = ", ".join(f"'{_truncate_val(k)}'" for k in top_items)
             tail_clauses.append(f"giá trị phổ biến: {items_str}")
-
-    # 2e. Dominant value flag (>= 90%)
-    if not is_completely_empty and distinct_count > 1 and top_samples:
-        denom = non_null_count
-        if denom == 0 and distinct_count <= MAXIMAL_ENUM_MAX_DISTINCT:
-            denom = sum(int(v) for v in top_samples.values())
-        if denom > 0:
-            dom_val, dom_cnt = max(top_samples.items(), key=lambda kv: int(kv[1]))
-            ratio = int(dom_cnt) / denom
-            if ratio >= MAXIMAL_DOMINANT_RATIO:
-                pct = round(ratio * 100)
-                tail_clauses.append(
-                    f"giá trị áp đảo: '{_truncate_val(dom_val)}' ({pct}%)"
-                )
 
     stat_sentence = ", ".join(main_clauses)
     if tail_clauses:
