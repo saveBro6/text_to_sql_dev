@@ -13,6 +13,7 @@ dependencies = [
     "polars>=2.2.0",
     "rapidfuzz>=3.14.7",
     "unidecode>=1.4.0",
+    "vllm>=0.34.0",
 ]
 
 [project.scripts]
