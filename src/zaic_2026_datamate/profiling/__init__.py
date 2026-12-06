@@ -15,6 +15,14 @@ from zaic_2026_datamate.profiling.maximal_composer import (
     build_table_context,
     compose_maximal_profile,
 )
+from zaic_2026_datamate.profiling.profile_manager import (
+    CalendarArtifacts,
+    ProfilingOrchestrator,
+    ProfilingResult,
+    profile_split,
+    profile_split_calendar,
+    resolve_biz_dir,
+)
 from zaic_2026_datamate.profiling.profile_summarizer import (
     ChatMessage,
     EngineMode,
@@ -50,6 +58,7 @@ from zaic_2026_datamate.profiling.vector_indexer import (
 )
 
 __all__ = [
+    "CalendarArtifacts",
     "ChatMessage",
     "ColumnCleanResult",
     "ColumnProfile",
@@ -65,6 +74,8 @@ __all__ = [
     "LLMEngineProtocol",
     "ProcessedColumnMetadata",
     "ProfileLLMSummarizer",
+    "ProfilingOrchestrator",
+    "ProfilingResult",
     "RawDatabaseProfiler",
     "SemanticVectorIndexer",
     "TableCleanReport",
@@ -85,5 +96,8 @@ __all__ = [
     "normalize_text",
     "parse_markdown_hierarchical",
     "profile_calendar_csv",
+    "profile_split",
+    "profile_split_calendar",
     "recursive_split_paragraph",
+    "resolve_biz_dir",
 ]

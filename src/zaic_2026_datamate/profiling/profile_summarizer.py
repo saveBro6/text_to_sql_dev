@@ -528,6 +528,7 @@ class ProfileLLMSummarizer:
         self,
         db_profile: DatabaseProfile | dict[str, Any],
         business_readme: str,
+        precomputed_minimal_profiles: dict[str, str] | None = None,
     ) -> dict[str, ProcessedColumnMetadata]:
         """Generate Minimal profiles via non-thinking LLM and Maximal profiles deterministically.
 
@@ -535,11 +536,17 @@ class ProfileLLMSummarizer:
             db_profile: Raw DatabaseProfile produced by RawDatabaseProfiler.
             business_readme: Business README.md text (required by default for minimal profiles;
                 pass empty string only if the business has no README).
+            precomputed_minimal_profiles: Optional mapping of 'table.column' -> precomputed
+                minimal summary strings (e.g., split-level calendar columns) to reuse without
+                redundant LLM calls while still composing business-specific maximal profiles.
 
         Returns:
             Mapping from 'table.column' keys to ProcessedColumnMetadata dicts.
         """
+        precomputed = precomputed_minimal_profiles or {}
         work_items: list[dict[str, Any]] = []
+        llm_indices: list[int] = []
+        llm_messages: list[list[ChatMessage]] = []
 
         for table_name, table_info in db_profile.get("tables", {}).items():
             total_rows = int(table_info.get("row_count", 0) or 0)
@@ -547,44 +554,67 @@ class ProfileLLMSummarizer:
             all_cols = list(columns.keys())
 
             for col_name, col_stats in columns.items():
-                sibling_cols = [c for c in all_cols if c != col_name]
-                messages = self.build_minimal_messages(
-                    table_name=table_name,
-                    col_name=col_name,
-                    col_stats=col_stats,
-                    sibling_cols=sibling_cols,
-                    business_readme=business_readme,
-                    total_rows=total_rows,
+                col_key = f"{table_name}.{col_name}"
+                cached_summary = precomputed.get(col_key)
+                has_cached = isinstance(cached_summary, str) and bool(
+                    cached_summary.strip()
                 )
+
+                item_idx = len(work_items)
+                if not has_cached:
+                    sibling_cols = [c for c in all_cols if c != col_name]
+                    messages = self.build_minimal_messages(
+                        table_name=table_name,
+                        col_name=col_name,
+                        col_stats=col_stats,
+                        sibling_cols=sibling_cols,
+                        business_readme=business_readme,
+                        total_rows=total_rows,
+                    )
+                    llm_indices.append(item_idx)
+                    llm_messages.append(messages)
+
                 work_items.append(
                     {
-                        "col_key": f"{table_name}.{col_name}",
+                        "col_key": col_key,
                         "table_name": table_name,
                         "col_name": col_name,
                         "total_rows": total_rows,
                         "col_stats": col_stats,
-                        "messages": messages,
+                        "precomputed_summary": (
+                            cached_summary.strip() if has_cached else None
+                        ),
                     }
                 )
 
         if not work_items:
             return {}
 
-        all_messages = [item["messages"] for item in work_items]
-        min_summaries: list[str] = []
-        for i in range(0, len(all_messages), self.batch_size):
-            chunk = all_messages[i : i + self.batch_size]
-            chunk_outs = self.llm.generate(
-                chunk,
-                max_tokens=DEFAULT_SUMMARY_MAX_TOKENS,
-                temperature=0.0,
-                stop=["\n\n", "</output>", "<|im_end|>", "<|endoftext|>"],
-                mode="summarize",
-                enable_thinking=False,
-            )
-            if isinstance(chunk_outs, str):
-                chunk_outs = [chunk_outs]
-            min_summaries.extend(chunk_outs)
+        min_summaries: list[str] = [""] * len(work_items)
+        for idx, item in enumerate(work_items):
+            if item["precomputed_summary"] is not None:
+                min_summaries[idx] = item["precomputed_summary"]
+
+        if llm_messages:
+            generated_summaries: list[str] = []
+            for i in range(0, len(llm_messages), self.batch_size):
+                chunk = llm_messages[i : i + self.batch_size]
+                chunk_outs = self.llm.generate(
+                    chunk,
+                    max_tokens=DEFAULT_SUMMARY_MAX_TOKENS,
+                    temperature=0.0,
+                    stop=["\n\n", "</output>", "<|im_end|>", "<|endoftext|>"],
+                    mode="summarize",
+                    enable_thinking=False,
+                )
+                if isinstance(chunk_outs, str):
+                    chunk_outs = [chunk_outs]
+                generated_summaries.extend(chunk_outs)
+
+            for pos, item_idx in enumerate(llm_indices):
+                min_summaries[item_idx] = (
+                    generated_summaries[pos] if pos < len(generated_summaries) else ""
+                )
 
         table_ctx_map = build_table_context(db_profile)
         join_index = build_join_index(db_profile)

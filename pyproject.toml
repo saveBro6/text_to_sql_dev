@@ -19,6 +19,8 @@ dependencies = [
 
 [project.scripts]
 zaic-2026-datamate = "zaic_2026_datamate:main"
+zaic-ingest = "zaic_2026_datamate.ingestion.cli:main"
+zaic-profile = "zaic_2026_datamate.profiling.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]
