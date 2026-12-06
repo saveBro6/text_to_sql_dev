@@ -13,4 +13,4 @@ wheels/
 docs/
 dataset/
 models/
-tmp/
+tmp*/
