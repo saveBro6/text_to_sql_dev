@@ -267,7 +267,7 @@ def compose_maximal_profile(
       1. Minimal semantic summary (lead-in)
       2. Compact statistical sentence (format, NULLs, cardinality/key role,
          range for high-cardinality columns, and full enum or top values)
-      3. Optional structural sentences (unified VIEW notice and cross-table joins)
+      3. Optional cross-table join sentence
     """
     _ = (table_name, col_name)
     sentences: list[str] = []
@@ -411,17 +411,7 @@ def compose_maximal_profile(
         stat_sentence = f"{stat_sentence}; {'; '.join(tail_clauses)}"
     sentences.append(_ensure_period(stat_sentence))
 
-    # 3. Unified VIEW notice
-    if table_ctx and table_ctx.is_unified_view and table_ctx.source_tables:
-        sources_str = ", ".join(table_ctx.source_tables[:5])
-        if len(table_ctx.source_tables) > 5:
-            sources_str += "..."
-        sentences.append(
-            f"Thuộc VIEW hợp nhất {len(table_ctx.source_tables)} bảng "
-            f"({sources_str}); ưu tiên truy vấn VIEW này."
-        )
-
-    # 4. Cross-table join candidates (role-only, no containment/Jaccard scores)
+    # 3. Cross-table join candidates (role-only, no containment/Jaccard scores)
     if join_list:
         join_strs: list[str] = []
         for j in join_list:

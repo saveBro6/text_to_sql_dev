@@ -436,8 +436,8 @@ def test_full_enumeration_and_frequent_values() -> None:
     assert "(26296)" not in freq_res
 
 
-def test_unified_view_notice() -> None:
-    """Verify unified VIEW metadata is rendered immediately after minimal profile."""
+def test_unified_view_notice_omitted_from_column_profile() -> None:
+    """Verify table-level unified VIEW notice is not repeated in column-level maximal profiles."""
     result = compose_maximal_profile(
         minimal_profile="Chi tiết bán hàng.",
         table_name="BanHang_TongHop",
@@ -457,10 +457,8 @@ def test_unified_view_notice() -> None:
             source_tables=("BanHang_2025", "BanHang_2026"),
         ),
     )
-    assert (
-        "Thuộc VIEW hợp nhất 2 bảng (BanHang_2025, BanHang_2026); "
-        "ưu tiên truy vấn VIEW này." in result
-    )
+    assert "VIEW hợp nhất" not in result
+    assert "BanHang_2025" not in result
 
 
 def test_build_join_index_containment_ranking_and_date_cast() -> None:
