@@ -1,4 +1,4 @@
-"""Profiling package for cleaning, raw profiling, deterministic composition, and LLM summarization."""
+"""Profiling package for cleaning, raw profiling, deterministic composition, LLM summarization, and indexing."""
 
 from zaic_2026_datamate.profiling.db_cleaner import (
     ColumnCleanResult,
@@ -34,6 +34,20 @@ from zaic_2026_datamate.profiling.raw_profiler import (
     UndocumentedJoin,
     profile_calendar_csv,
 )
+from zaic_2026_datamate.profiling.value_indexer import (
+    HybridValueIndexer,
+    ValueMatch,
+    hybrid_string_score,
+    normalize_text,
+)
+from zaic_2026_datamate.profiling.vector_indexer import (
+    EmbedderProtocol,
+    SemanticVectorIndexer,
+    clear_embedder_cache,
+    get_embedder_cache_size,
+    parse_markdown_hierarchical,
+    recursive_split_paragraph,
+)
 
 __all__ = [
     "ChatMessage",
@@ -42,7 +56,9 @@ __all__ = [
     "DatabaseCleanReport",
     "DatabaseCleaner",
     "DatabaseProfile",
+    "EmbedderProtocol",
     "EngineMode",
+    "HybridValueIndexer",
     "JoinCandidateMetadata",
     "JoinDirection",
     "JoinRef",
@@ -50,16 +66,24 @@ __all__ = [
     "ProcessedColumnMetadata",
     "ProfileLLMSummarizer",
     "RawDatabaseProfiler",
+    "SemanticVectorIndexer",
     "TableCleanReport",
     "TableContext",
     "TableProfile",
     "UndocumentedJoin",
     "VLLMEngine",
+    "ValueMatch",
     "build_join_index",
     "build_table_context",
     "clean_database",
+    "clear_embedder_cache",
     "compose_maximal_profile",
     "create_engine",
+    "get_embedder_cache_size",
+    "hybrid_string_score",
     "load_business_readme",
+    "normalize_text",
+    "parse_markdown_hierarchical",
     "profile_calendar_csv",
+    "recursive_split_paragraph",
 ]
