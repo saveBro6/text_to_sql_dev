@@ -183,6 +183,12 @@ def test_vllm_engine_sql_gen_mode_configures_reasoning_and_budget(
     init_kwargs = fake_llm_cls.call_args.kwargs
     assert init_kwargs["max_model_len"] == 16384
     assert init_kwargs["reasoning_config"] is engine.reasoning_config
+    assert engine.language_model_only is True
+    assert init_kwargs["language_model_only"] is True
+
+    engine_mm = VLLMEngine(mode="sql_gen", language_model_only=False)
+    assert engine_mm.language_model_only is False
+    assert fake_llm_cls.call_args.kwargs["language_model_only"] is False
 
     out = engine.generate(
         "SQL prompt",

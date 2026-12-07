@@ -232,6 +232,7 @@ class VLLMEngine:
         dtype: str = "auto",
         quantization: str | None = DEFAULT_QUANTIZATION,
         reasoning_config: Any | None = None,
+        language_model_only: bool = True,
         **kwargs: Any,
     ) -> None:
         """Initialize vLLM engine with mode-isolated context length and reasoning settings.
@@ -251,6 +252,8 @@ class VLLMEngine:
             dtype: Model precision dtype.
             quantization: Optional quantization scheme (e.g. 'fp8', 'awq').
             reasoning_config: Optional explicit vLLM ReasoningConfig override.
+            language_model_only: Skip multimodal vision encoder weights in vLLM to save VRAM
+                (defaults to True for text-only SQL/profiling inference).
             **kwargs: Additional keyword arguments forwarded to vllm.LLM.
         """
         from vllm import LLM
@@ -290,6 +293,7 @@ class VLLMEngine:
         self.max_model_len = resolved_max_len
         self.tensor_parallel_size = tensor_parallel_size
         self.quantization = quantization
+        self.language_model_only = language_model_only
 
         resolved_reasoning_config = reasoning_config
         if validated_mode == "sql_gen" and resolved_reasoning_config is None:
@@ -313,6 +317,7 @@ class VLLMEngine:
             "trust_remote_code": trust_remote_code,
             "dtype": dtype,
             "quantization": quantization,
+            "language_model_only": language_model_only,
             **kwargs,
         }
         if resolved_reasoning_config is not None:
