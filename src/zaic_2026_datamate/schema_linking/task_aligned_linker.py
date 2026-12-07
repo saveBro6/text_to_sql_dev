@@ -10,6 +10,7 @@ detection and 1-hop bridge table closure.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -31,6 +32,7 @@ from zaic_2026_datamate.profiling.profile_manager import (
     ProfilingResult,
     _write_json_atomic,
 )
+from zaic_2026_datamate.profiling.value_indexer import normalize_text
 from zaic_2026_datamate.schema_linking.ast_parser import SQLASTExtractor
 from zaic_2026_datamate.schema_linking.context_builder import (
     SchemaContextBuilder,
@@ -53,6 +55,27 @@ _UNIQUE_KEY_ALLOWED_FORMATS: frozenset[str] = frozenset({
     "STRING",
 })
 _DEFAULT_STOP_TOKENS: list[str] = ["<|im_end|>", "<|endoftext|>", "\n\n\n"]
+
+
+def _is_literal_grounded_in_question(literal: str, question: str) -> bool:
+    """Return True if a SQL literal has lexical grounding in the user question."""
+    if not question or not question.strip():
+        return True
+    l_norm = normalize_text(literal)
+    q_norm = normalize_text(question)
+    if not l_norm or not q_norm:
+        return False
+    if f" {l_norm} " in f" {q_norm} ":
+        return True
+    l_tokens = set(l_norm.split())
+    q_tokens = set(q_norm.split())
+    if len(l_tokens) >= 2:
+        overlap = l_tokens & q_tokens
+        if len(overlap) >= math.ceil(len(l_tokens) / 2) and any(
+            len(tok) >= 3 for tok in overlap
+        ):
+            return True
+    return False
 
 
 @dataclass
@@ -471,6 +494,7 @@ class TaskAlignedSchemaLinker:
         known_columns: set[str],
         processed_metadata: dict[str, Any] | None = None,
         suppressed_tables: set[str] | None = None,
+        question: str = "",
     ) -> tuple[
         set[str],
         list[tuple[str, list[str]]],
@@ -536,8 +560,24 @@ class TaskAlignedSchemaLinker:
             if not active_matches:
                 continue
 
-            for active_cols, raw_val, score in active_matches:
-                if score >= self.literal_mismatch_threshold:
+            if _is_literal_grounded_in_question(lit, question):
+                lit_folded_ground = lit.strip().casefold()
+                exact_matches = [
+                    (active_cols, raw_val, score)
+                    for active_cols, raw_val, score in active_matches
+                    if score >= 0.999 or raw_val.strip().casefold() == lit_folded_ground
+                ]
+                if exact_matches:
+                    chosen_grounded = exact_matches
+                else:
+                    best_score = max(score for _, _, score in active_matches)
+                    min_score = max(self.value_mismatch_threshold, best_score - 0.02)
+                    chosen_grounded = [
+                        (active_cols, raw_val, score)
+                        for active_cols, raw_val, score in active_matches
+                        if score >= min_score
+                    ]
+                for active_cols, raw_val, score in chosen_grounded:
                     grounded_candidates.append({
                         "mention": lit,
                         "canonical_value": raw_val,
@@ -858,6 +898,7 @@ class TaskAlignedSchemaLinker:
                         known_columns=all_columns,
                         processed_metadata=resolved_metadata,
                         suppressed_tables=suppressed_tables,
+                        question=st["question"],
                     )
                 )
                 st["grounded_from_sql"].extend(sql_grounded)

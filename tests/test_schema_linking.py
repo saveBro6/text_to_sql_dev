@@ -999,3 +999,52 @@ def test_unquoted_value_grounding_guards_and_subspan_suppression() -> None:
         assert "bao" in quoted_vals
     finally:
         val_idx.close()
+
+
+def test_sql_probe_hallucinated_literals_excluded_from_grounded_literals() -> None:
+    """Verify hallucinated SQL literals and secondary fuzzy neighbors do not pollute grounded_literals."""
+    metadata, raw_profile = _build_sample_schema()
+    metadata["orders.unit"] = _make_col_meta(
+        "orders",
+        "unit",
+        samples=["lốc", "lon"],
+    )
+    val_idx, vec_idx = _build_indexers(metadata)
+    try:
+        stub_llm = _StubSQLEngine(
+            wave_responses=[
+                [
+                    (
+                        'SELECT COUNT(DISTINCT T1."order_id") FROM "orders" AS T1 '
+                        "WHERE T1.\"status\" = 'Hoàn thành' AND T1.\"unit\" = 'lốc';"
+                    ),
+                    (
+                        'SELECT T1."product_code" FROM "products" AS T1 '
+                        "WHERE T1.\"product_name\" = 'Tra sua tran chau L';"
+                    ),
+                ]
+            ]
+        )
+        linker = TaskAlignedSchemaLinker(llm_engine=stub_llm, max_retries=0)
+        results = linker.link_batch(
+            [
+                {"id": "q_clean", "question": "Số đơn hàng quý 4/2025 là bao nhiêu?"},
+                {"id": "q_entity", "question": "Mã của Trà sữa trân châu L?"},
+            ],
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            cases="ce",
+        )
+
+        # Hallucinated 'Hoàn thành', 'lốc', and secondary 'lon' must not leak into grounded_literals
+        assert results[0].grounded_literals == []
+        ddl_clean = results[0].format_for_sql_generation(metadata, raw_profile=raw_profile)
+        assert "-- Grounded Values:" not in ddl_clean
+
+        # Question-grounded entity keeps only its exact canonical value without secondary noise
+        entity_vals = {g["canonical_value"] for g in results[1].grounded_literals}
+        assert entity_vals == {"Trà sữa trân châu (L)"}
+    finally:
+        val_idx.close()
