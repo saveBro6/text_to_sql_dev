@@ -392,11 +392,21 @@ def test_embed_gpu_util_prod_vs_local_and_end_to_end_pipeline(
         _FakeOrchestrator,
     )
 
+    sample_grounded_literals = [
+        {
+            "column": "Sales.status",
+            "canonical_value": "Hoàn thành",
+            "mention": "hoàn thành",
+            "score": 1.0,
+        }
+    ]
+
     def _fake_link_batch(self: Any, qs: list[dict[str, Any]], **kwargs: Any) -> list[SchemaLinkingResult]:
         return [
             SchemaLinkingResult(
                 final_linked_schema={'"Sales"."revenue"', '"Sales"."status"'},
                 canonical_schema={"Sales.revenue", "Sales.status"},
+                grounded_literals=list(sample_grounded_literals),
             )
             for _ in qs
         ]
@@ -440,6 +450,8 @@ def test_embed_gpu_util_prod_vs_local_and_end_to_end_pipeline(
     assert log_ok["final_predicted_type"] == "number"
     assert log_ok["final_predicted_answer"] == 200000
     assert log_ok["sql_generation"]["retry_count"] == 0
+    assert log_ok["linking_summary"]["grounded_literals_count"] == 1
+    assert log_ok["linking_summary"]["grounded_literals"] == sample_grounded_literals
 
     log_missing = json.loads(
         (result_dir / "logs" / "q_missing_biz.json").read_text(encoding="utf-8")

@@ -81,6 +81,7 @@ def _summarize_linking_result(link_res: SchemaLinkingResult) -> dict[str, Any]:
         "canonical_columns": sorted(link_res.canonical_schema),
         "preserved_keys": sorted(link_res.preserved_keys),
         "grounded_literals_count": len(link_res.grounded_literals),
+        "grounded_literals": list(link_res.grounded_literals),
         "total_retries": link_res.total_retries,
         "llm_calls": link_res.llm_calls,
         "small_db_fast_path": link_res.small_db_fast_path,
