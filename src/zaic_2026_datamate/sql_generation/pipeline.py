@@ -163,6 +163,7 @@ class SQLGenerationPipeline:
         cls,
         split: str | Path,
         *,
+        questions_path: Path | str | None = None,
         llm_engine: LLMEngineProtocol | Any | None = None,
         embedder: Any | None = None,
         vector_model_path: str = DEFAULT_EMBED_MODEL_PATH,
@@ -178,17 +179,30 @@ class SQLGenerationPipeline:
         quantize: str | None = None,
     ) -> SQLGenerationPipeline:
         """Create a pipeline configured from a dataset split name or directory path."""
-        paths = resolve_split_paths(split, require_questions=True)
+        paths = resolve_split_paths(
+            split,
+            require_questions=(questions_path is None),
+        )
         split_dir: Path = paths["split_dir"]
         data_dir: Path = paths["data_dir"]
         rulebook_path: Path | None = paths["rulebook_path"]
         calendar_path: Path | None = paths["calendar_path"]
-        questions_path: Path | None = paths["questions_path"]
+        resolved_questions_path: Path | None = (
+            Path(questions_path).resolve()
+            if questions_path is not None
+            else paths["questions_path"]
+        )
 
+        # When a subset split inherits data/ from its parent split, reuse the parent split's cache dir
+        cache_split_name = (
+            data_dir.parent.name
+            if data_dir.name == "data" and data_dir.parent != split_dir
+            else split_dir.name
+        )
         resolved_cache_base = (
             Path(cache_dir).resolve()
             if cache_dir is not None
-            else (DEFAULT_PROFILE_CACHE_DIR / split_dir.name).resolve()
+            else (DEFAULT_PROFILE_CACHE_DIR / cache_split_name).resolve()
         )
         if result_dir is not None:
             resolved_result_dir = Path(result_dir).resolve()
@@ -210,7 +224,7 @@ class SQLGenerationPipeline:
             logs_dir=logs_dir,
             cache_base_dir=resolved_cache_base,
             split_name_or_path=split,
-            questions_path=questions_path,
+            questions_path=resolved_questions_path,
             cases=cases,
             max_retries=max_retries,
             abstain_on_zero_scalar=abstain_on_zero_scalar,

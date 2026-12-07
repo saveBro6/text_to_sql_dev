@@ -594,3 +594,63 @@ def test_pipeline_preflight_profiling_fault_isolation_and_no_duplicate_submissio
     assert lines[0] == {"id": "q_bad", "type": "abstain"}
     assert lines[1] == {"id": "q_good_1", "type": "number", "answer": 200000}
     assert lines[2] == {"id": "q_good_2", "type": "number", "answer": 200000}
+
+
+def test_subset_split_inherits_parent_data_rulebook_calendar_and_cache_and_cli_questions(
+    tmp_path: Path,
+) -> None:
+    from zaic_2026_datamate.constants import DEFAULT_PROFILE_CACHE_DIR
+    from zaic_2026_datamate.ingestion import resolve_split_paths
+    from zaic_2026_datamate.sql_generation.cli import build_parser
+
+    # Build a synthetic parent split ("eval_base") and questions-only subset ("eval_base_sub")
+    parent_split = tmp_path / "eval_base"
+    (parent_split / "data" / "biz_001").mkdir(parents=True)
+    (parent_split / "rulebook.md").write_text("# Parent Rulebook", encoding="utf-8")
+    (parent_split / "calendar.csv").write_text("date\n2026-01-01\n", encoding="utf-8")
+
+    subset_split = tmp_path / "eval_base_sub"
+    subset_split.mkdir(parents=True)
+    subset_questions = subset_split / "questions.jsonl"
+    subset_questions.write_text(
+        '{"id": "q1", "business_id": "biz_001", "question": "Test?", "as_of_date": "2026-01-01"}\n',
+        encoding="utf-8",
+    )
+
+    resolved = resolve_split_paths(subset_split, require_questions=True)
+    assert resolved["split_dir"] == subset_split.resolve()
+    assert resolved["data_dir"] == (parent_split / "data").resolve()
+    assert resolved["rulebook_path"] == (parent_split / "rulebook.md").resolve()
+    assert resolved["calendar_path"] == (parent_split / "calendar.csv").resolve()
+    assert resolved["questions_path"] == subset_questions.resolve()
+
+    pipeline_sub = SQLGenerationPipeline.from_split(subset_split)
+    assert pipeline_sub.data_dir == (parent_split / "data").resolve()
+    assert pipeline_sub.rulebook_path == (parent_split / "rulebook.md").resolve()
+    assert pipeline_sub.calendar_path == (parent_split / "calendar.csv").resolve()
+    assert pipeline_sub.questions_path == subset_questions.resolve()
+    assert pipeline_sub.cache_base_dir == (DEFAULT_PROFILE_CACHE_DIR / "eval_base").resolve()
+
+    # Explicit --questions override works even when parent_split has no questions.jsonl
+    custom_q = tmp_path / "custom_questions.jsonl"
+    custom_q.write_text(
+        '{"id": "q2", "business_id": "biz_001", "question": "Custom?", "as_of_date": "2026-01-01"}\n',
+        encoding="utf-8",
+    )
+    pipeline_override = SQLGenerationPipeline.from_split(
+        parent_split,
+        questions_path=custom_q,
+    )
+    assert pipeline_override.questions_path == custom_q.resolve()
+    assert pipeline_override.data_dir == (parent_split / "data").resolve()
+
+    args = build_parser().parse_args([
+        "--split",
+        str(parent_split),
+        "--questions",
+        str(custom_q),
+        "--limit",
+        "10",
+    ])
+    assert args.questions == custom_q
+    assert args.limit == 10

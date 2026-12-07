@@ -22,6 +22,24 @@ def infer_split_name(path: Path) -> str | None:
     return None
 
 
+def _find_parent_split_dir(split_dir: Path) -> Path | None:
+    """Locate a sibling parent split directory containing ``data/`` for subset splits.
+
+    Walks underscore-delimited prefixes of ``split_dir.name`` from longest to shortest
+    without hardcoding dataset split names.
+    """
+    name = split_dir.name
+    parent = split_dir.parent
+    while "_" in name:
+        name = name.rsplit("_", 1)[0]
+        if not name:
+            break
+        candidate = (parent / name).resolve()
+        if candidate.is_dir() and (candidate / "data").is_dir():
+            return candidate
+    return None
+
+
 def resolve_split_paths(
     split_name_or_path: str | Path,
     base_dir: Path | str = "dataset",
@@ -45,10 +63,22 @@ def resolve_split_paths(
             f"Could not locate dataset split directory for '{split_name_or_path}' at '{split_dir}'."
         )
 
-    data_dir = split_dir / "data" if (split_dir / "data").is_dir() else split_dir
+    has_local_data = (split_dir / "data").is_dir()
+    data_dir = split_dir / "data" if has_local_data else split_dir
     rulebook_path = split_dir / "rulebook.md"
     calendar_candidate = split_dir / "calendar.csv"
     questions_candidate = split_dir / "questions.jsonl"
+
+    # For questions-only subset splits (no local data/ or business subdirectories),
+    # inherit data/, rulebook.md, and calendar.csv from the matching parent split directory.
+    if not has_local_data and not any(entry.is_dir() for entry in split_dir.iterdir()):
+        parent_split = _find_parent_split_dir(split_dir)
+        if parent_split is not None:
+            data_dir = parent_split / "data"
+            if not rulebook_path.is_file() and (parent_split / "rulebook.md").is_file():
+                rulebook_path = parent_split / "rulebook.md"
+            if not calendar_candidate.is_file() and (parent_split / "calendar.csv").is_file():
+                calendar_candidate = parent_split / "calendar.csv"
 
     if require_questions and not questions_candidate.is_file():
         raise FileNotFoundError(f"Questions file not found: {questions_candidate}")

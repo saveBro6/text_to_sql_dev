@@ -28,6 +28,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Dataset split name (e.g. train_dev, public_test) or directory path.",
     )
     parser.add_argument(
+        "--questions",
+        type=Path,
+        default=None,
+        help="Optional path to a custom questions.jsonl file overriding the split's questions.jsonl.",
+    )
+    parser.add_argument(
         "--biz-id",
         type=str,
         default=None,
@@ -103,6 +109,7 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
     pipeline = SQLGenerationPipeline.from_split(
         split=args.split,
+        questions_path=args.questions,
         cache_dir=args.cache_dir,
         result_dir=args.result_dir,
         cases=args.cases,
