@@ -22,6 +22,7 @@ from zaic_2026_datamate.profiling.vector_indexer import SemanticVectorIndexer
 from zaic_2026_datamate.schema_linking.cli import build_parser
 from zaic_2026_datamate.schema_linking.context_builder import (
     SchemaContextBuilder,
+    _is_pure_temporal_phrase,
     extract_readme_business_notes,
     parse_case_spec,
     select_relevant_rulebook_sections,
@@ -1046,5 +1047,102 @@ def test_sql_probe_hallucinated_literals_excluded_from_grounded_literals() -> No
         # Question-grounded entity keeps only its exact canonical value without secondary noise
         entity_vals = {g["canonical_value"] for g in results[1].grounded_literals}
         assert entity_vals == {"Trà sữa trân châu (L)"}
+    finally:
+        val_idx.close()
+
+
+def test_is_pure_temporal_phrase_classifier() -> None:
+    """Verify pure temporal classifier catches time spans while sparing entities and districts."""
+    for temporal in (
+        "tháng 4/2026",
+        "tháng 4 năm 2026",
+        "quý 2/2025",
+        "Q4/2025",
+        "trong tháng 4/2026",
+        "từ tháng 1/2026",
+        "hôm nay",
+        "hôm qua",
+        "tháng trước",
+        "quý này",
+        "năm ngoái",
+        "ngày 15/03/2026",
+        "15/03/2026",
+        "2026-04-01",
+    ):
+        assert _is_pure_temporal_phrase(temporal), f"Expected temporal: {temporal}"
+
+    for non_temporal in (
+        "Bánh trung thu 2026",
+        "Bia Tiger lon",
+        "gói cước tháng 4",
+        "Q1",
+        "Q7",
+        "doanh thu tháng 4/2026",
+        "",
+    ):
+        assert not _is_pure_temporal_phrase(non_temporal), (
+            f"Unexpected temporal classification: {non_temporal}"
+        )
+
+
+def test_temporal_unquoted_ngrams_do_not_pollute_grounded_literals() -> None:
+    """Verify pure temporal unquoted n-grams are skipped while entities and quoted phrases remain grounded."""
+    metadata: dict[str, dict[str, Any]] = {
+        "sales.item_name": _make_col_meta(
+            "sales",
+            "item_name",
+            samples=["Tổng tháng 4/2026", "Bia Tiger lon", "Bánh trung thu 2026"],
+        ),
+        "sales.note": _make_col_meta(
+            "sales",
+            "note",
+            samples=["Khuyến mãi tháng 4/2026"],
+        ),
+    }
+    val_idx = HybridValueIndexer()
+    val_idx.build_index(metadata)
+    try:
+        builder = SchemaContextBuilder()
+
+        # Pure temporal question should not match 'Tổng tháng 4/2026' or 'Khuyến mãi tháng 4/2026'
+        temporal_ctx = builder.retrieve_focused_context(
+            question="Doanh thu tháng 4/2026 bao nhiêu?",
+            value_indexer=val_idx,
+            vector_indexer=None,
+            processed_metadata=metadata,
+        )
+        assert temporal_ctx.grounded_literals == []
+
+        # Real entity with a year still grounds accurately while temporal span is skipped
+        entity_ctx = builder.retrieve_focused_context(
+            question="Doanh thu Bánh trung thu 2026 trong tháng 4/2026 là bao nhiêu?",
+            value_indexer=val_idx,
+            vector_indexer=None,
+            processed_metadata=metadata,
+        )
+        entity_vals = {g["canonical_value"] for g in entity_ctx.grounded_literals}
+        assert entity_vals == {"Bánh trung thu 2026"}
+
+        # Explicit quoted pure temporal phrase remains exempt from unquoted temporal filters
+        quoted_temporal_ctx = builder.retrieve_focused_context(
+            question="Tìm dòng 'tháng 4/2026' trong bảng",
+            value_indexer=val_idx,
+            vector_indexer=None,
+            processed_metadata=metadata,
+        )
+        quoted_temporal_vals = {
+            g["canonical_value"] for g in quoted_temporal_ctx.grounded_literals
+        }
+        assert "Tổng tháng 4/2026" in quoted_temporal_vals
+
+        # Explicit quoted full literal also remains grounded
+        quoted_ctx = builder.retrieve_focused_context(
+            question="Tìm dòng 'Tổng tháng 4/2026' trong bảng",
+            value_indexer=val_idx,
+            vector_indexer=None,
+            processed_metadata=metadata,
+        )
+        quoted_vals = {g["canonical_value"] for g in quoted_ctx.grounded_literals}
+        assert "Tổng tháng 4/2026" in quoted_vals
     finally:
         val_idx.close()

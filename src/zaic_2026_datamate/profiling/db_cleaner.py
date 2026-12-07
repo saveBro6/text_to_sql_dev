@@ -12,6 +12,7 @@ value-based identifier protection, and full idempotency.
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from pathlib import Path
@@ -27,6 +28,11 @@ from zaic_2026_datamate.constants import (
     DEFAULT_CLEAN_MIN_PARSE_RATIO,
     DEFAULT_CLEAN_PRECHECK_RATIO,
     DEFAULT_CLEAN_SAMPLE_SIZE,
+    DEFAULT_SUBTOTAL_CORE_COL_MIN_RATIO,
+    DEFAULT_SUBTOTAL_MAX_REMOVAL_RATIO,
+    DEFAULT_SUBTOTAL_MIN_CORE_COLS,
+    DEFAULT_SUBTOTAL_MIN_TABLE_ROWS,
+    DEFAULT_SUBTOTAL_ROW_NULL_CORE_RATIO,
     EN_DATE_ABBR_REGEX,
     EN_DATE_FULL_REGEX,
     EN_DATE_WEEKDAY_REGEX,
@@ -50,6 +56,7 @@ from zaic_2026_datamate.constants import (
     SLASH_DATE_SHORT_REGEX,
     SLASH_DATETIME_REGEX,
     STANDARD_THOUSAND_SEPARATOR_REGEX,
+    SUBTOTAL_LABEL_REGEX,
     VN_DATE_ABBR_REGEX,
     VN_DATE_FULL_REGEX,
     VN_DATE_WEEKDAY_REGEX,
@@ -96,6 +103,7 @@ class TableCleanReport(TypedDict):
     table_name: str
     row_count: int
     rebuilt: bool
+    subtotal_rows_removed: int
     columns: dict[str, ColumnCleanResult]
 
 
@@ -105,6 +113,7 @@ class DatabaseCleanReport(TypedDict):
     db_path: str
     tables_rebuilt: int
     columns_cleaned: int
+    subtotal_rows_removed: int
     tables: dict[str, TableCleanReport]
 
 
@@ -714,12 +723,13 @@ class DatabaseCleaner:
             tables_report: dict[str, TableCleanReport] = {}
             modified_tables: dict[str, tuple[pl.DataFrame, dict[str, str]]] = {}
             total_cols_cleaned = 0
+            total_subtotal_removed = 0
 
             for tbl_name in table_names:
                 orig_types = self._get_sqlite_column_types(conn, tbl_name)
                 df = self._read_table_df(conn, tbl_name)
-                cleaned_df, col_reports, table_modified = self._clean_dataframe(
-                    df, orig_types
+                cleaned_df, col_reports, table_modified, subtotal_removed = (
+                    self._clean_dataframe(df, orig_types)
                 )
 
                 rebuilt = table_modified and df.width > 0
@@ -730,10 +740,12 @@ class DatabaseCleaner:
                     modified_tables[tbl_name] = (cleaned_df, resolved_sql_types)
 
                 total_cols_cleaned += sum(1 for r in col_reports.values() if r["modified"])
+                total_subtotal_removed += subtotal_removed
                 tables_report[tbl_name] = {
                     "table_name": tbl_name,
                     "row_count": cleaned_df.height,
                     "rebuilt": rebuilt,
+                    "subtotal_rows_removed": subtotal_removed,
                     "columns": col_reports,
                 }
 
@@ -744,6 +756,7 @@ class DatabaseCleaner:
                 "db_path": str(self.db_path),
                 "tables_rebuilt": len(modified_tables),
                 "columns_cleaned": total_cols_cleaned,
+                "subtotal_rows_removed": total_subtotal_removed,
                 "tables": tables_report,
             }
         finally:
@@ -779,8 +792,8 @@ class DatabaseCleaner:
         self,
         df: pl.DataFrame,
         orig_sqlite_types: dict[str, str],
-    ) -> tuple[pl.DataFrame, dict[str, ColumnCleanResult], bool]:
-        """Clean every column in a DataFrame and report which columns changed."""
+    ) -> tuple[pl.DataFrame, dict[str, ColumnCleanResult], bool, int]:
+        """Clean every column in a DataFrame, drop Excel subtotal rows, and report changes."""
         new_series_list: list[pl.Series] = []
         col_reports: dict[str, ColumnCleanResult] = {}
         any_modified = False
@@ -797,7 +810,107 @@ class DatabaseCleaner:
                 any_modified = True
 
         cleaned_df = pl.DataFrame(new_series_list) if new_series_list else df
-        return cleaned_df, col_reports, any_modified
+        cleaned_df, subtotal_removed = self._drop_subtotal_rows(df, cleaned_df)
+        if subtotal_removed > 0:
+            any_modified = True
+        return cleaned_df, col_reports, any_modified, subtotal_removed
+
+    @staticmethod
+    def _drop_subtotal_rows(
+        raw_df: pl.DataFrame,
+        cleaned_df: pl.DataFrame,
+    ) -> tuple[pl.DataFrame, int]:
+        """Detect and drop spreadsheet subtotal/summary rows using structural and lexical guards.
+
+        A row is removed only when ALL of the following hold:
+        1. The table has enough rows and dense core columns (>= 90% non-null).
+        2. At least 60% of core columns (and >= 2 core columns) are NULL on the row.
+        3. At least one numeric column on the row is non-null.
+        4. At least one text column (checked on both cleaned text and pre-coercion raw strings)
+           matches a universal subtotal/summary label prefix.
+        5. Total matched rows do not exceed the defensive 15% table removal cap.
+        """
+        n_rows = cleaned_df.height
+        if (
+            n_rows < DEFAULT_SUBTOTAL_MIN_TABLE_ROWS
+            or cleaned_df.width < DEFAULT_SUBTOTAL_MIN_CORE_COLS
+        ):
+            return cleaned_df, 0
+
+        core_cols = [
+            col
+            for col in cleaned_df.columns
+            if ((n_rows - cleaned_df[col].null_count()) / n_rows)
+            >= DEFAULT_SUBTOTAL_CORE_COL_MIN_RATIO
+        ]
+        if len(core_cols) < DEFAULT_SUBTOTAL_MIN_CORE_COLS:
+            return cleaned_df, 0
+
+        numeric_cols = [
+            col for col in cleaned_df.columns if cleaned_df[col].dtype.is_numeric()
+        ]
+        if not numeric_cols:
+            return cleaned_df, 0
+
+        min_null_cores = max(
+            2, math.ceil(len(core_cols) * DEFAULT_SUBTOTAL_ROW_NULL_CORE_RATIO)
+        )
+        structural_df = cleaned_df.select(
+            (
+                pl.sum_horizontal([pl.col(c).is_null().cast(pl.UInt32) for c in core_cols])
+                >= min_null_cores
+            ).alias("sparse_core"),
+            pl.any_horizontal([pl.col(c).is_not_null() for c in numeric_cols]).alias(
+                "has_numeric"
+            ),
+        )
+
+        label_pattern = SUBTOTAL_LABEL_REGEX.pattern
+        label_masks: list[pl.Series] = []
+        for col in cleaned_df.columns:
+            if col in raw_df.columns and raw_df[col].dtype == pl.String:
+                label_masks.append(
+                    raw_df.select(
+                        pl.col(col)
+                        .str.normalize("NFC")
+                        .str.strip_chars()
+                        .str.to_lowercase()
+                        .str.contains(label_pattern)
+                        .fill_null(False)
+                        .alias("m")
+                    )["m"]
+                )
+            elif cleaned_df[col].dtype == pl.String:
+                label_masks.append(
+                    cleaned_df.select(
+                        pl.col(col)
+                        .str.to_lowercase()
+                        .str.contains(label_pattern)
+                        .fill_null(False)
+                        .alias("m")
+                    )["m"]
+                )
+
+        if not label_masks:
+            return cleaned_df, 0
+
+        has_label_series = pl.DataFrame(
+            {f"m{i}": s for i, s in enumerate(label_masks)}
+        ).select(pl.any_horizontal(pl.all()).alias("has_label"))["has_label"]
+
+        subtotal_mask = (
+            structural_df["sparse_core"]
+            & structural_df["has_numeric"]
+            & has_label_series
+        )
+        removed_count = int(subtotal_mask.sum())
+        if (
+            removed_count == 0
+            or (removed_count / n_rows) > DEFAULT_SUBTOTAL_MAX_REMOVAL_RATIO
+        ):
+            return cleaned_df, 0
+
+        return cleaned_df.filter(~subtotal_mask), removed_count
 
     def _clean_single_column(
         self,

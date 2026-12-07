@@ -44,6 +44,29 @@ from zaic_2026_datamate.schema_linking.ddl_formatter import (
 
 _QUOTED_PHRASE_RE: re.Pattern[str] = re.compile(r"['\"]([^'\"]+)['\"]")
 _EDGE_PUNCT_CHARS: str = ".,?!:;()[]{}'\"`~@#$%^&*+=/\\|<>"
+_TEMPORAL_CORE_PATTERN: str = (
+    r"(?:"
+    r"(?:ngay|tuan|thang|quy|nam)\s+\d{1,4}"
+    r"(?:\s+(?:thang|nam)\s+\d{1,4}|\s+\d{1,4}){0,2}"
+    r"|q\s+[1-4](?:\s+nam)?\s+\d{4}"
+    r"|(?:hom\s+(?:nay|qua|kia))"
+    r"|(?:(?:ngay|tuan|thang|quy|nam)\s+(?:nay|truoc|sau|qua|ngoai|toi))"
+    r"|\d{1,4}(?:\s+\d{1,4}){1,2}"
+    r")"
+)
+_PURE_TEMPORAL_PHRASE_RE: re.Pattern[str] = re.compile(
+    rf"^(?:(?:tu|den|trong|cua|vao|cho|het)\s+)?{_TEMPORAL_CORE_PATTERN}$"
+)
+_TEMPORAL_SPAN_RE: re.Pattern[str] = re.compile(rf"\b{_TEMPORAL_CORE_PATTERN}\b")
+_TEMPORAL_LEADING_PREPS: frozenset[str] = frozenset({
+    "tu",
+    "den",
+    "trong",
+    "cua",
+    "vao",
+    "cho",
+    "het",
+})
 _SCHEMA_LISTING_HEADING_ROOTS: frozenset[str] = frozenset({
     "file",
     "tep",
@@ -485,6 +508,50 @@ def _passes_unquoted_length_guard(
     return (len(t_norm) / len(q_norm)) >= min_len_ratio
 
 
+def _is_pure_temporal_phrase(phrase: str) -> bool:
+    """Return True if an unquoted n-gram is solely a temporal expression.
+
+    Prevents date/month/quarter/relative time expressions from matching noisy
+    substring labels in non-date text columns via HybridValueIndexer, while
+    leaving explicit quoted mentions and entity phrases containing dates intact.
+    """
+    norm = normalize_text(phrase)
+    if not norm:
+        return False
+    return bool(_PURE_TEMPORAL_PHRASE_RE.fullmatch(norm))
+
+
+def _passes_unquoted_temporal_guard(phrase: str, raw_val: str) -> bool:
+    """Reject unquoted matches driven solely by a shared temporal sub-span.
+
+    When an unquoted n-gram overlaps a temporal phrase (e.g. ``thu tháng 4/2026``),
+    the non-temporal tokens of the n-gram must still meaningfully overlap the
+    non-temporal tokens of the matched DB value. Non-temporal phrases pass immediately.
+    """
+    q_norm = normalize_text(phrase)
+    if not q_norm or not _TEMPORAL_SPAN_RE.search(q_norm):
+        return True
+
+    t_norm = normalize_text(raw_val)
+    q_rem_tokens = [
+        tok
+        for tok in _TEMPORAL_SPAN_RE.sub(" ", q_norm).split()
+        if tok not in _TEMPORAL_LEADING_PREPS
+    ]
+    t_rem_tokens = [
+        tok
+        for tok in _TEMPORAL_SPAN_RE.sub(" ", t_norm).split()
+        if tok not in _TEMPORAL_LEADING_PREPS
+    ]
+    if not q_rem_tokens or not t_rem_tokens:
+        return False
+
+    q_set = set(q_rem_tokens)
+    t_set = set(t_rem_tokens)
+    overlap = q_set & t_set
+    return len(overlap) >= math.ceil(len(q_set) / 2)
+
+
 class SchemaContextBuilder:
     """Constructs focused schema contexts and prefix-cached prompt variants."""
 
@@ -641,6 +708,8 @@ class SchemaContextBuilder:
                     ngram = " ".join(words[idx : idx + size]).strip()
                     if len(ngram) < 2 or not _has_alphabetic_chars(ngram):
                         continue
+                    if _is_pure_temporal_phrase(ngram):
+                        continue
                     if ngram.casefold() in seen_quoted:
                         continue
                     if ngram not in query_cache:
@@ -656,6 +725,8 @@ class SchemaContextBuilder:
                             min_value_len=self.unquoted_min_value_len,
                             min_len_ratio=self.unquoted_min_len_ratio,
                         ):
+                            continue
+                        if not _passes_unquoted_temporal_guard(ngram, raw_val):
                             continue
                         active_cols = [
                             c

@@ -20,6 +20,20 @@ FIXED_NUMERIC_CODE_MIN_LEN: int = 8
 EXCEL_SERIAL_MIN: int = 36526  # 2000-01-01
 EXCEL_SERIAL_MAX: int = 55153  # 2050-12-31
 EXCEL_SERIAL_MONETARY_MAX_RATIO: float = 0.50
+DEFAULT_SUBTOTAL_CORE_COL_MIN_RATIO: float = 0.90
+DEFAULT_SUBTOTAL_ROW_NULL_CORE_RATIO: float = 0.60
+DEFAULT_SUBTOTAL_MAX_REMOVAL_RATIO: float = 0.15
+DEFAULT_SUBTOTAL_MIN_TABLE_ROWS: int = 5
+DEFAULT_SUBTOTAL_MIN_CORE_COLS: int = 3
+SUBTOTAL_LABEL_REGEX: re.Pattern[str] = re.compile(
+    r"(?i)^(?:"
+    r"tổng(?:\s+(?:cộng|tháng|quý|năm|tuần|ngày|tiền|doanh\s+thu|chi\s+phí|hợp))?"
+    r"|tong(?:\s+(?:cong|thang|quy|nam|tuan|ngay|tien|doanh\s+thu|chi\s+phi|hop))?"
+    r"|cộng(?:\s+(?:dồn|tháng|quý|năm|lại))?"
+    r"|cong(?:\s+(?:don|thang|quy|nam|lai))?"
+    r"|(?:grand\s+|sub\s*-?\s*)?total"
+    r")(?:\b|[\s:(\-/]|$)"
+)
 
 NULL_SENTINEL_STRINGS: frozenset[str] = frozenset({
     "",
@@ -363,6 +377,11 @@ __all__ = [
     "DEFAULT_SQL_LLM_MAX_LENGTH",
     "DEFAULT_SQL_MAX_TOKENS",
     "DEFAULT_SQL_THINKING_TOKEN_BUDGET",
+    "DEFAULT_SUBTOTAL_CORE_COL_MIN_RATIO",
+    "DEFAULT_SUBTOTAL_MAX_REMOVAL_RATIO",
+    "DEFAULT_SUBTOTAL_MIN_CORE_COLS",
+    "DEFAULT_SUBTOTAL_MIN_TABLE_ROWS",
+    "DEFAULT_SUBTOTAL_ROW_NULL_CORE_RATIO",
     "DEFAULT_SUMMARY_GPU_UTIL",
     "DEFAULT_SUMMARY_LLM_MAX_LENGTH",
     "DEFAULT_SUMMARY_MAX_SAMPLE_CHARS",
@@ -409,6 +428,7 @@ __all__ = [
     "SLASH_DATE_REGEX",
     "SLASH_DATE_SHORT_REGEX",
     "STANDARD_THOUSAND_SEPARATOR_REGEX",
+    "SUBTOTAL_LABEL_REGEX",
     "VALID_SCHEMA_LINKING_CASES",
     "VALUE_INDEX_SKIP_FORMATS",
     "VALUE_INDEX_SKIP_SQLITE_TYPES",
