@@ -29,6 +29,7 @@ from zaic_2026_datamate.constants import (
     DEFAULT_REASONING_START_STR,
     DEFAULT_SQL_LLM_MAX_LENGTH,
     DEFAULT_SQL_MAX_TOKENS,
+    DEFAULT_SUMMARY_GPU_UTIL,
     DEFAULT_SUMMARY_LLM_MAX_LENGTH,
     DEFAULT_SUMMARY_MAX_SAMPLE_CHARS,
     DEFAULT_SUMMARY_MAX_TOKENS,
@@ -224,7 +225,7 @@ class VLLMEngine:
         self,
         model: str | None = None,
         mode: EngineMode = "summarize",
-        gpu_memory_utilization: float = DEFAULT_PROD_GPU_UTIL,
+        gpu_memory_utilization: float | None = None,
         max_model_len: int | None = None,
         tensor_parallel_size: int = 1,
         trust_remote_code: bool = True,
@@ -241,7 +242,9 @@ class VLLMEngine:
             mode: Engine operating mode ('summarize' disables ReasoningConfig and defaults
                 max_model_len to 8192; 'sql_gen' attaches JSON-SQL ReasoningConfig and defaults
                 max_model_len to 16384).
-            gpu_memory_utilization: Fraction of GPU memory allocated to vLLM.
+            gpu_memory_utilization: Optional fraction of GPU memory allocated to vLLM. Defaults to
+                DEFAULT_SUMMARY_GPU_UTIL when mode='summarize' and DEFAULT_PROD_GPU_UTIL when
+                mode='sql_gen'.
             max_model_len: Optional explicit context length override.
             tensor_parallel_size: Tensor parallel degree.
             trust_remote_code: Whether to trust remote model code.
@@ -262,6 +265,15 @@ class VLLMEngine:
                 else DEFAULT_PROD_MODEL
             )
         )
+        resolved_gpu_util = (
+            gpu_memory_utilization
+            if gpu_memory_utilization is not None
+            else (
+                DEFAULT_SUMMARY_GPU_UTIL
+                if validated_mode == "summarize"
+                else DEFAULT_PROD_GPU_UTIL
+            )
+        )
         resolved_max_len = (
             max_model_len
             if max_model_len is not None
@@ -274,7 +286,7 @@ class VLLMEngine:
 
         self.model_name = resolved_model
         self.mode: EngineMode = validated_mode
-        self.gpu_memory_utilization = gpu_memory_utilization
+        self.gpu_memory_utilization = resolved_gpu_util
         self.max_model_len = resolved_max_len
         self.tensor_parallel_size = tensor_parallel_size
         self.quantization = quantization
@@ -295,7 +307,7 @@ class VLLMEngine:
 
         llm_kwargs: dict[str, Any] = {
             "model": resolved_model,
-            "gpu_memory_utilization": gpu_memory_utilization,
+            "gpu_memory_utilization": resolved_gpu_util,
             "max_model_len": resolved_max_len,
             "tensor_parallel_size": tensor_parallel_size,
             "trust_remote_code": trust_remote_code,
@@ -438,8 +450,8 @@ def create_engine(
 ) -> VLLMEngine:
     """Create a mode-configured VLLMEngine for local or production environments.
 
-    - Mode 'summarize' (default): DEFAULT_SUMMARY_MODEL (Qwen/Qwen3-1.7B), max_model_len=8192,
-      no ReasoningConfig, non-thinking chat.
+    - Mode 'summarize' (default): DEFAULT_SUMMARY_MODEL (Qwen/Qwen3-1.7B),
+      DEFAULT_SUMMARY_GPU_UTIL (0.75), max_model_len=8192, no ReasoningConfig, non-thinking chat.
     - Mode 'sql_gen': DEFAULT_PROD_MODEL (Qwen/Qwen3.5-9B) in production or DEFAULT_LOCAL_MODEL
       (Qwen/Qwen3-1.7B) when local=True, max_model_len=16384, JSON-SQL ReasoningConfig enabled.
     - Local mode (local=True): always uses DEFAULT_LOCAL_MODEL and DEFAULT_LOCAL_GPU_UTIL.
@@ -453,11 +465,14 @@ def create_engine(
         resolved_model = DEFAULT_SUMMARY_MODEL
     else:
         resolved_model = DEFAULT_PROD_MODEL
-    resolved_gpu_util = (
-        gpu_memory_utilization
-        if gpu_memory_utilization is not None
-        else (DEFAULT_LOCAL_GPU_UTIL if local else DEFAULT_PROD_GPU_UTIL)
-    )
+    if gpu_memory_utilization is not None:
+        resolved_gpu_util = gpu_memory_utilization
+    elif local:
+        resolved_gpu_util = DEFAULT_LOCAL_GPU_UTIL
+    elif validated_mode == "summarize":
+        resolved_gpu_util = DEFAULT_SUMMARY_GPU_UTIL
+    else:
+        resolved_gpu_util = DEFAULT_PROD_GPU_UTIL
     resolved_quantization = (
         quantize
         if quantize is not None

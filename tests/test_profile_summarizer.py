@@ -24,6 +24,7 @@ from zaic_2026_datamate.constants import (
     DEFAULT_REASONING_START_STR,
     DEFAULT_SQL_LLM_MAX_LENGTH,
     DEFAULT_SQL_MAX_TOKENS,
+    DEFAULT_SUMMARY_GPU_UTIL,
     DEFAULT_SUMMARY_LLM_MAX_LENGTH,
     DEFAULT_SUMMARY_MAX_SAMPLE_CHARS,
     DEFAULT_SUMMARY_MAX_TOKENS,
@@ -278,10 +279,10 @@ def test_create_engine_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_llm_cls = MagicMock(return_value=MagicMock())
     monkeypatch.setattr(vllm, "LLM", fake_llm_cls)
 
-    # Prod/Colab summarize -> DEFAULT_SUMMARY_MODEL (Qwen3-1.7B) with prod GPU util
+    # Prod/Colab summarize -> DEFAULT_SUMMARY_MODEL (Qwen3-1.7B) with summary GPU util
     prod_sum = create_engine()
     assert prod_sum.model_name == DEFAULT_SUMMARY_MODEL
-    assert prod_sum.gpu_memory_utilization == DEFAULT_PROD_GPU_UTIL
+    assert prod_sum.gpu_memory_utilization == DEFAULT_SUMMARY_GPU_UTIL == 0.75
     assert prod_sum.mode == "summarize"
     assert prod_sum.max_model_len == DEFAULT_SUMMARY_LLM_MAX_LENGTH
     assert prod_sum.reasoning_config is None
@@ -310,13 +311,23 @@ def test_create_engine_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     assert local_sql.quantization == "fp8"
     assert local_sql.reasoning_config is not None
 
-    # Explicit model override always wins
-    custom_eng = create_engine(local=True, mode="summarize", model="/app/models/custom")
+    # Explicit model and GPU util overrides always win
+    custom_eng = create_engine(
+        local=True,
+        mode="summarize",
+        model="/app/models/custom",
+        gpu_memory_utilization=0.60,
+    )
     assert custom_eng.model_name == "/app/models/custom"
+    assert custom_eng.gpu_memory_utilization == 0.60
 
     # Direct VLLMEngine defaults match mode
-    assert VLLMEngine(mode="summarize").model_name == DEFAULT_SUMMARY_MODEL
-    assert VLLMEngine(mode="sql_gen").model_name == DEFAULT_PROD_MODEL
+    direct_sum = VLLMEngine(mode="summarize")
+    assert direct_sum.model_name == DEFAULT_SUMMARY_MODEL
+    assert direct_sum.gpu_memory_utilization == DEFAULT_SUMMARY_GPU_UTIL
+    direct_sql = VLLMEngine(mode="sql_gen")
+    assert direct_sql.model_name == DEFAULT_PROD_MODEL
+    assert direct_sql.gpu_memory_utilization == DEFAULT_PROD_GPU_UTIL
 
 
 def test_business_readme_contract_and_prefix_cache_stability(tmp_path: Path) -> None:
