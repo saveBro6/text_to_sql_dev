@@ -809,6 +809,10 @@ class SemanticVectorIndexer:
         clean_query = unicodedata.normalize("NFC", query).strip() if query else ""
         if self.index.ntotal == 0 or not clean_query or top_k <= 0:
             return []
+        if doc_type is not None and not any(
+            doc.get("type") == doc_type for doc in self.doc_map
+        ):
+            return []
 
         ntotal = int(self.index.ntotal)
         search_k = ntotal if doc_type else min(int(top_k), ntotal)
@@ -873,6 +877,14 @@ class SemanticVectorIndexer:
             if int(limit) > 0
         }
         if self.index.ntotal == 0 or not clean_query or not active_limits:
+            return results
+        available_types = {doc.get("type") for doc in self.doc_map}
+        active_limits = {
+            dtype: limit
+            for dtype, limit in active_limits.items()
+            if dtype in available_types
+        }
+        if not active_limits:
             return results
 
         query_vec = self._encode_texts([clean_query])

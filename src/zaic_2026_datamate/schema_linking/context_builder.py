@@ -885,6 +885,19 @@ class SchemaContextBuilder:
         formatted_prompt = f"{system_content}\n\n{user_content}"
         return messages, formatted_prompt
 
+    @staticmethod
+    def _vector_index_has_doc_type(vector_indexer: Any, doc_type: str) -> bool:
+        """Return True unless vector_indexer exposes doc_map without any doc of doc_type."""
+        if vector_indexer is None:
+            return False
+        doc_map = getattr(vector_indexer, "doc_map", None)
+        if isinstance(doc_map, list):
+            return any(
+                isinstance(doc, dict) and doc.get("type") == doc_type
+                for doc in doc_map
+            )
+        return True
+
     def _retrieve_rulebook_context(
         self,
         question: str,
@@ -892,7 +905,11 @@ class SchemaContextBuilder:
         rulebook_text: str,
     ) -> str:
         """Retrieve relevant rulebook clauses via FAISS when indexed, else lexical fallback."""
-        if vector_indexer is not None and hasattr(vector_indexer, "search_rules"):
+        if (
+            vector_indexer is not None
+            and hasattr(vector_indexer, "search_rules")
+            and self._vector_index_has_doc_type(vector_indexer, "rulebook")
+        ):
             rule_hits = vector_indexer.search_rules(question, top_k=self.top_k_rules)
             chunks = [
                 str(hit.get("content", "")).strip()
@@ -956,6 +973,7 @@ class SchemaContextBuilder:
                 not fast_readme
                 and vector_indexer is not None
                 and hasattr(vector_indexer, "search_readme")
+                and self._vector_index_has_doc_type(vector_indexer, "readme")
             ):
                 readme_hits = vector_indexer.search_readme(
                     question, top_k=self.top_k_readme
@@ -1039,6 +1057,7 @@ class SchemaContextBuilder:
             and not case_e_readme
             and vector_indexer is not None
             and hasattr(vector_indexer, "search_readme")
+            and self._vector_index_has_doc_type(vector_indexer, "readme")
         ):
             readme_hits = vector_indexer.search_readme(question, top_k=self.top_k_readme)
             chunks = [

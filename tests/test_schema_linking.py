@@ -908,3 +908,60 @@ def test_cli_parser_defaults_and_no_mock_classes_in_production_modules() -> None
     assert args.seed == DEFAULT_LINKING_SEED
     assert args.no_small_db_fast_path is False
     assert args.local is False
+
+
+def test_column_only_vector_index_skips_embedder_for_missing_doc_types() -> None:
+    """Verify column-only FAISS skips encoding/loading embedder on search_rules/search_readme and Small-DB Fast Path."""
+    metadata, raw_profile = _build_sample_schema()
+    val_idx = HybridValueIndexer()
+    val_idx.build_index(metadata)
+
+    class _CountingEmbedder(_DeterministicEmbedder):
+        def __init__(self) -> None:
+            super().__init__(dimension=64)
+            self.encode_calls = 0
+
+        def encode(
+            self,
+            sentences: list[str] | str,
+            batch_size: int | None = None,
+            max_length: int | None = None,
+            **kwargs: Any,
+        ) -> dict[str, np.ndarray]:
+            self.encode_calls += 1
+            return super().encode(
+                sentences, batch_size=batch_size, max_length=max_length, **kwargs
+            )
+
+    embedder = _CountingEmbedder()
+    vec_idx = SemanticVectorIndexer(model_path="stub-embedder", embedder=embedder)
+    vec_idx.build_index(processed_metadata=metadata, rulebook_text="", readme_text="")
+    build_calls = embedder.encode_calls
+    assert build_calls >= 1
+
+    try:
+        # Direct calls for missing doc_types must short-circuit with zero encode calls
+        assert vec_idx.search_rules("doanh thu tháng này", top_k=3) == []
+        assert vec_idx.search_readme("quy đổi đơn vị", top_k=2) == []
+        assert vec_idx.search_by_types("doanh thu", {"rulebook": 3, "readme": 2}) == {
+            "rulebook": [],
+            "readme": [],
+        }
+        assert embedder.encode_calls == build_calls
+
+        # Small-DB Fast Path build_variants must also trigger zero encode calls
+        builder = SchemaContextBuilder(small_db_max_cols=25, enable_small_db_fast_path=True)
+        variants = builder.build_variants(
+            question="Số đơn hàng quý 4/2025 là bao nhiêu?",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            rulebook_text="## Doanh thu\nChỉ tính đơn không hủy.",
+            cases="ce",
+        )
+        assert len(variants) == 1
+        assert variants[0].extra_metadata["small_db_fast_path"] is True
+        assert embedder.encode_calls == build_calls
+    finally:
+        val_idx.close()
