@@ -23,6 +23,9 @@ from zaic_2026_datamate.constants import (
     DEFAULT_LINKING_MAX_TOKENS,
     DEFAULT_LINKING_SEED,
     DEFAULT_LINKING_VALUE_MISMATCH_THRESHOLD,
+    SCHEMA_LINKING_RETRY_COLUMN_MISMATCH_TEMPLATE,
+    SCHEMA_LINKING_RETRY_GUIDANCE_TEMPLATE,
+    SCHEMA_LINKING_RETRY_VALUE_MISMATCH_TEMPLATE,
 )
 from zaic_2026_datamate.profiling.profile_manager import (
     ProfilingResult,
@@ -565,9 +568,11 @@ class TaskAlignedSchemaLinker:
                     )
                 )[:3]
                 warning_lines.append(
-                    f"- Literal '{lit}' was matched to column(s) {sorted_cols} "
-                    f"with canonical DB value(s): {top_vals}. "
-                    f"Use these columns and exact DB values for filtering."
+                    SCHEMA_LINKING_RETRY_COLUMN_MISMATCH_TEMPLATE.format(
+                        literal=lit,
+                        columns=sorted_cols,
+                        values=top_vals,
+                    )
                 )
                 continue
 
@@ -615,8 +620,11 @@ class TaskAlignedSchemaLinker:
                 )[:3]
                 mismatches.append((lit, hit_cols))
                 warning_lines.append(
-                    f"- Literal '{lit}' does not exactly match DB values in {hit_cols}. "
-                    f"Use exact canonical DB value(s): {canonical_vals}."
+                    SCHEMA_LINKING_RETRY_VALUE_MISMATCH_TEMPLATE.format(
+                        literal=lit,
+                        columns=hit_cols,
+                        values=canonical_vals,
+                    )
                 )
 
         return new_cols, mismatches, warning_lines, grounded_candidates
@@ -866,11 +874,9 @@ class TaskAlignedSchemaLinker:
                     if not st["current_schema"].issubset(variant.schema_cols):
                         schema_in_sys = False
 
-                    reprompt_guidance = (
-                        f"Previously generated SQL: {test_sql}\n"
-                        f"Detected column/value mismatches:\n"
-                        + "\n".join(warning_lines)
-                        + "\nRevise the SQLite query using the corrected columns and exact canonical DB values."
+                    reprompt_guidance = SCHEMA_LINKING_RETRY_GUIDANCE_TEMPLATE.format(
+                        previous_sql=test_sql,
+                        warnings="\n".join(warning_lines),
                     )
                     retry_msgs, _ = self.context_builder.build_variant_messages(
                         question=st["question"],

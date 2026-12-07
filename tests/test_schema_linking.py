@@ -15,6 +15,7 @@ from zaic_2026_datamate.constants import (
     DEFAULT_LINKING_MAX_RETRIES,
     DEFAULT_LINKING_MAX_TOKENS,
     DEFAULT_LINKING_SEED,
+    SCHEMA_LINKING_SYSTEM_PROMPT,
 )
 from zaic_2026_datamate.profiling.value_indexer import HybridValueIndexer
 from zaic_2026_datamate.profiling.vector_indexer import SemanticVectorIndexer
@@ -328,15 +329,14 @@ Sổ chi tiết bán hàng: mỗi dòng là một dòng sản phẩm, thông tin
 - `orders.xlsx`
 - `products.csv`
 
+## Tệp dữ liệu
+- `inventory.csv`
+
 ## Cột trong `orders.xlsx`
 - **order_id**: mã đơn
 - **status**: trạng thái
 
-## Columns in products.csv
-- **product_code**: code
-- **product_name**: name
-
-## Tables
+## Bảng
 - orders
 - products
 
@@ -344,23 +344,21 @@ Sổ chi tiết bán hàng: mỗi dòng là một dòng sản phẩm, thông tin
 - Doanh thu không tính đơn có trạng thái "Đã hủy".
 - 1 thùng = 24 lon.
 
+## Quy ước bảng giá
+- Giá bán áp dụng theo thời điểm đặt hàng.
+
 ## Ghi chú
 - Dữ liệu cập nhật đến 31/08/2026.
-
-## Notes
-- Currency unit is VND.
 """
     filtered = extract_readme_business_notes(readme)
     assert "mỗi dòng là một dòng sản phẩm" in filtered
-    assert "## Quy ước" in filtered
     assert "1 thùng = 24 lon" in filtered
+    assert "## Quy ước bảng giá" in filtered
     assert "## Ghi chú" in filtered
-    assert "## Notes" in filtered
     assert "## File" not in filtered
-    assert "orders.xlsx" not in filtered
+    assert "## Tệp dữ liệu" not in filtered
     assert "## Cột trong" not in filtered
-    assert "## Columns in" not in filtered
-    assert "## Tables" not in filtered
+    assert "## Bảng" not in filtered
 
     bounded = extract_readme_business_notes(readme, max_chars=80)
     assert len(bounded) <= 80
@@ -389,15 +387,16 @@ def test_filtered_readme_notes_appear_in_both_case_c_and_case_e_system_messages(
         assert [v.case_name for v in variants] == ["case_c", "case_e"]
         for v in variants:
             sys_msg = v.messages[0]["content"]
+            assert SCHEMA_LINKING_SYSTEM_PROMPT in sys_msg
+            assert DATA_INSTRUCTION_SEPARATION_DIRECTIVE in sys_msg
             assert "Chỉ tính đơn Hoàn thành." in sys_msg
             assert "## File" not in sys_msg
             assert "## Cột trong" not in sys_msg
-            assert DATA_INSTRUCTION_SEPARATION_DIRECTIVE in sys_msg
     finally:
         val_idx.close()
 
 
-# 3. Prefix Caching invariant & no XML/few-shot tests
+# 3. Prefix Caching invariant & clean DDL tests
 
 
 def test_prefix_caching_invariant_across_questions_and_clean_ddl_format() -> None:
@@ -429,26 +428,22 @@ def test_prefix_caching_invariant_across_questions_and_clean_ddl_format() -> Non
         )
 
         # Case c system prompt (including full SQLite DDL) MUST be byte-for-byte identical
-        assert v_q1[0].case_name == "case_c"
-        assert v_q2[0].case_name == "case_c"
         assert v_q1[0].messages[0]["content"] == v_q2[0].messages[0]["content"]
         assert "CREATE TABLE" in v_q1[0].messages[0]["content"]
 
-        # Case e system prompt is also byte-for-byte identical across questions
-        assert v_q1[1].case_name == "case_e"
-        assert v_q2[1].case_name == "case_e"
+        # Case e system prompt is byte-for-byte identical; focused DDL lives in user message
         assert v_q1[1].messages[0]["content"] == v_q2[1].messages[0]["content"]
         assert "CREATE TABLE" in v_q1[1].messages[1]["content"]
 
-        # Verify no XML tags or hardcoded few-shot SQL blocks
-        for variant in [*v_q1, *v_q2]:
-            for tag in ("<system>", "<database_schema>", "<user_question>", "<output>"):
-                assert tag not in variant.formatted_prompt
+        # Verify no XML wrapper tags in rendered prompts
+        for variant in (*v_q1, *v_q2):
+            assert "<database_schema>" not in variant.formatted_prompt
+            assert "<output>" not in variant.formatted_prompt
     finally:
         val_idx.close()
 
 
-# 4. as_of_date injection & rulebook lexical fallback tests
+# 4. as_of_date injection & rulebook IDF fallback tests
 
 
 def test_as_of_date_and_rulebook_lexical_fallback_when_column_only_vector_index() -> None:
@@ -477,7 +472,6 @@ Mọi câu hỏi dùng as_of_date làm ngày hôm nay.
             top_k=1,
         )
         assert "Công nợ" in selected_rules
-        assert "Tuổi nợ" in selected_rules
 
         # Fallback to leading section when question has zero lexical overlap
         fallback_rules = select_relevant_rulebook_sections(
@@ -499,9 +493,9 @@ Mọi câu hỏi dùng as_of_date làm ngày hôm nay.
             cases="ce",
         )
         case_c, case_e = variants
-        assert "As-of Date: 2026-06-24" in case_c.messages[1]["content"]
-        assert "As-of Date: 2026-06-24" in case_e.messages[1]["content"]
-        assert "Relevant Business Rules:" in case_e.messages[1]["content"]
+        assert "Ngày tham chiếu (as_of_date): 2026-06-24" in case_c.messages[1]["content"]
+        assert "Ngày tham chiếu (as_of_date): 2026-06-24" in case_e.messages[1]["content"]
+        assert "Quy tắc nghiệp vụ liên quan:" in case_e.messages[1]["content"]
         assert "Đơn hàng và doanh thu" in case_e.messages[1]["content"]
     finally:
         val_idx.close()

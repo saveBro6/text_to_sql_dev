@@ -31,6 +31,7 @@ from zaic_2026_datamate.constants import (
     DEFAULT_LINKING_VALUE_THRESHOLD,
     DEFAULT_SCHEMA_LINKING_CASES,
     DEFAULT_SMALL_DB_MAX_COLS,
+    SCHEMA_LINKING_SYSTEM_PROMPT,
     VALID_SCHEMA_LINKING_CASES,
 )
 from zaic_2026_datamate.profiling.value_indexer import normalize_text
@@ -39,119 +40,14 @@ from zaic_2026_datamate.schema_linking.ddl_formatter import (
     format_schema_ddl,
 )
 
-_HEADING_RE: re.Pattern[str] = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _QUOTED_PHRASE_RE: re.Pattern[str] = re.compile(r"['\"]([^'\"]+)['\"]")
-_PURE_NUMERIC_RE: re.Pattern[str] = re.compile(r"^[\d\s.,/%:+\-]+$")
 _EDGE_PUNCT_CHARS: str = ".,?!:;()[]{}'\"`~@#$%^&*+=/\\|<>"
-
-# Data-agnostic heading patterns for file-listing and column-dictionary README sections
-# that duplicate information already present in SQLite DDL profiles.
-_SKIP_README_HEADING_RE: re.Pattern[str] = re.compile(
-    r"^(?:"
-    r"(?:danh\s+sach\s+|cac\s+|mo\s+ta\s+|cau\s+truc\s+|list\s+of\s+|data\s+)?"
-    r"(?:file|files|tep|tap\s+tin|cot|column|columns|field|fields|bang|table|tables|schema)"
-    r"(?:\s+(?:trong|cua|du\s+lieu|in|of|list|descriptions?|definitions?|dictionary|structure))?"
-    r"(?:\b|$)"
-    r")",
-    re.IGNORECASE,
-)
-
-# Minimal language-general function words used solely to filter noisy question n-grams
-# and down-weight non-content tokens in lexical rulebook scoring.
-_FUNCTION_STOPWORDS: frozenset[str] = frozenset({
-    # Vietnamese function/question words
-    "la",
-    "cua",
-    "trong",
-    "co",
-    "bao",
-    "nhieu",
-    "nhiu",
-    "bnhiu",
-    "cho",
-    "voi",
-    "cac",
-    "khong",
-    "duoc",
-    "dc",
-    "nay",
-    "nao",
-    "nhung",
-    "mot",
-    "tai",
-    "tu",
-    "den",
-    "va",
-    "hay",
-    "hoac",
-    "thi",
-    "ma",
-    "da",
-    "dang",
-    "se",
-    "bi",
-    "theo",
-    "ve",
-    "tren",
-    "duoi",
-    "khi",
-    "neu",
-    "nhu",
-    "gi",
-    "ai",
-    "dau",
-    "sao",
-    "nhat",
-    "hon",
-    "kem",
+_SCHEMA_LISTING_HEADING_ROOTS: frozenset[str] = frozenset({
+    "file",
+    "tep",
+    "cot",
     "bang",
-    "a",
-    "o",
-    "vi",
-    "de",
-    "ra",
-    "vao",
-    "len",
-    "xuong",
-    # English function/question words
-    "the",
-    "and",
-    "for",
-    "are",
-    "was",
-    "were",
-    "with",
-    "from",
-    "that",
-    "this",
-    "what",
-    "which",
-    "who",
-    "how",
-    "many",
-    "much",
-    "all",
-    "any",
-    "not",
-    "has",
-    "have",
-    "had",
-    "can",
-    "into",
-    "than",
-    "per",
 })
-
-_SYSTEM_BASE_INSTRUCTIONS: str = (
-    "You are an expert SQLite engineer for Vietnamese SMB databases.\n"
-    "Write a single executable SQLite SELECT/WITH query to answer the user's question "
-    "using ONLY the tables and columns defined in the provided SQLite DDL schema.\n"
-    "Rules:\n"
-    "1. Output ONLY the raw executable SQLite query (no markdown fences, no commentary, no explanation).\n"
-    '2. Always double-quote table and column identifiers (e.g. "Table"."Column").\n'
-    "3. Use concise table aliases (e.g. AS T1, AS T2) and qualify columns when joining tables.\n"
-    "4. Match exact canonical string values shown in schema samples or Grounded DB Values."
-)
 
 
 @dataclass
@@ -263,30 +159,36 @@ def _truncate_text(text: str, max_chars: int) -> str:
     return f"{cut.rstrip()}{suffix}"
 
 
-def extract_readme_business_notes(
-    readme_text: str,
-    max_chars: int = DEFAULT_LINKING_README_MAX_CHARS,
-) -> str:
-    """Extract business conventions and notes from README.md while stripping schema listings.
+def _has_alphabetic_chars(text: str) -> bool:
+    """Return True if text contains at least one alphabetic character."""
+    return any(ch.isalpha() for ch in text)
 
-    Since Minimal/Maximal SQLite DDL profiles already document tables and column
-    descriptions, this filter drops ``##`` sections whose headings indicate file listings
-    or per-column/table dictionaries, while retaining the overview preamble and all
-    business convention, rule, or note sections.
-    """
-    if not readme_text or not readme_text.strip() or max_chars <= 0:
-        return ""
 
-    normalized = unicodedata.normalize("NFC", readme_text).strip()
-    lines = normalized.splitlines()
+def _split_markdown_sections(
+    markdown_text: str,
+    *,
+    include_h3: bool = False,
+) -> tuple[str, list[tuple[str, str]]]:
+    """Split Markdown text into `(preamble_text, [(heading_breadcrumb, section_text), ...])`."""
+    normalized = unicodedata.normalize("NFC", markdown_text).strip()
+    if not normalized:
+        return "", []
 
     preamble_lines: list[str] = []
-    sections: list[tuple[str, list[str]]] = []
+    sections: list[tuple[str, str]] = []
+    in_code_block = False
+    parent_h2 = ""
     current_heading: str | None = None
     current_lines: list[str] = []
-    in_code_block = False
 
-    for line in lines:
+    def _flush() -> None:
+        if current_heading is None:
+            return
+        body = "\n".join(current_lines).strip()
+        if body:
+            sections.append((current_heading, body))
+
+    for line in normalized.splitlines():
         stripped = line.strip()
         if stripped.startswith("```"):
             if not (not in_code_block and stripped.endswith("```") and len(stripped) >= 6):
@@ -298,12 +200,24 @@ def extract_readme_business_notes(
             continue
 
         if not in_code_block:
-            h_match = _HEADING_RE.match(stripped)
-            if h_match and len(h_match.group(1)) == 2:
-                if current_heading is not None:
-                    sections.append((current_heading, current_lines))
-                current_heading = h_match.group(2).strip()
+            if stripped.startswith("##") and len(stripped) > 2 and stripped[2].isspace():
+                _flush()
+                title = stripped[2:].strip().rstrip("#").strip()
+                parent_h2 = title
+                current_heading = title
                 current_lines = [line]
+                continue
+            if (
+                include_h3
+                and stripped.startswith("###")
+                and len(stripped) > 3
+                and stripped[3].isspace()
+            ):
+                _flush()
+                title = stripped[3:].strip().rstrip("#").strip()
+                current_heading = f"{parent_h2} > {title}" if parent_h2 else title
+                header_prefix = f"## {parent_h2}\n{line}" if parent_h2 else line
+                current_lines = [header_prefix]
                 continue
 
         if current_heading is None:
@@ -311,27 +225,42 @@ def extract_readme_business_notes(
         else:
             current_lines.append(line)
 
-    if current_heading is not None:
-        sections.append((current_heading, current_lines))
+    _flush()
+    preamble_text = "\n".join(preamble_lines).strip()
+    return preamble_text, sections
 
+
+def extract_readme_business_notes(
+    readme_text: str,
+    max_chars: int = DEFAULT_LINKING_README_MAX_CHARS,
+) -> str:
+    """Extract business conventions and notes from README.md while stripping schema listings.
+
+    Since Minimal/Maximal SQLite DDL profiles already document tables and column
+    descriptions, this filter drops ``##`` sections whose leading heading token indicates
+    file, column, or table listings while retaining overview lines and business conventions.
+    """
+    if not readme_text or not readme_text.strip() or max_chars <= 0:
+        return ""
+
+    preamble, md_sections = _split_markdown_sections(readme_text, include_h3=False)
     kept_blocks: list[str] = []
 
-    # Keep non-heading overview lines from the preamble if present.
-    preamble_body = [
-        ln
-        for ln in preamble_lines
-        if ln.strip() and not (_HEADING_RE.match(ln.strip()) and ln.strip().startswith("# "))
-    ]
-    if preamble_body:
-        kept_blocks.append("\n".join(preamble_body).strip())
+    if preamble:
+        preamble_body = [
+            ln
+            for ln in preamble.splitlines()
+            if ln.strip()
+            and not (ln.strip().startswith("#") and len(ln.strip()) > 1 and ln.strip()[1].isspace())
+        ]
+        if preamble_body:
+            kept_blocks.append("\n".join(preamble_body).strip())
 
-    for heading_title, sec_lines in sections:
-        heading_norm = normalize_text(heading_title)
-        if heading_norm and _SKIP_README_HEADING_RE.match(heading_norm):
+    for heading_title, sec_text in md_sections:
+        tokens = normalize_text(heading_title).split()
+        if tokens and tokens[0] in _SCHEMA_LISTING_HEADING_ROOTS:
             continue
-        sec_text = "\n".join(sec_lines).strip()
-        if sec_text:
-            kept_blocks.append(sec_text)
+        kept_blocks.append(sec_text)
 
     if not kept_blocks:
         return ""
@@ -340,16 +269,12 @@ def extract_readme_business_notes(
     return _truncate_text(joined, max_chars)
 
 
-def _extract_content_tokens(text: str) -> list[str]:
-    """Normalize text into content tokens excluding single chars and function stopwords."""
+def _tokenize_terms(text: str) -> list[str]:
+    """Normalize text into lowercase alphanumeric tokens of length >= 2."""
     norm = normalize_text(text)
     if not norm:
         return []
-    return [
-        tok
-        for tok in norm.split()
-        if len(tok) >= 2 and tok not in _FUNCTION_STOPWORDS
-    ]
+    return [tok for tok in norm.split() if len(tok) >= 2]
 
 
 def _make_bigrams(tokens: list[str]) -> set[tuple[str, str]]:
@@ -359,98 +284,65 @@ def _make_bigrams(tokens: list[str]) -> set[tuple[str, str]]:
     return {(tokens[i], tokens[i + 1]) for i in range(len(tokens) - 1)}
 
 
-def _split_markdown_sections(markdown_text: str) -> list[tuple[str, str]]:
-    """Split Markdown text into (heading_breadcrumb, section_text) blocks on ## / ###."""
-    normalized = unicodedata.normalize("NFC", markdown_text).strip()
-    if not normalized:
-        return []
-
-    lines = normalized.splitlines()
-    sections: list[tuple[str, str]] = []
-    in_code_block = False
-    parent_h2 = ""
-    current_heading = ""
-    current_lines: list[str] = []
-
-    def _flush() -> None:
-        body = "\n".join(current_lines).strip()
-        if body:
-            sections.append((current_heading, body))
-
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            if not (not in_code_block and stripped.endswith("```") and len(stripped) >= 6):
-                in_code_block = not in_code_block
-            current_lines.append(line)
-            continue
-
-        if not in_code_block:
-            h_match = _HEADING_RE.match(stripped)
-            if h_match:
-                level = len(h_match.group(1))
-                title = h_match.group(2).strip()
-                if level == 2:
-                    _flush()
-                    parent_h2 = title
-                    current_heading = title
-                    current_lines = [line]
-                    continue
-                if level == 3:
-                    _flush()
-                    current_heading = f"{parent_h2} > {title}" if parent_h2 else title
-                    header_prefix = f"## {parent_h2}\n{line}" if parent_h2 else line
-                    current_lines = [header_prefix]
-                    continue
-
-        current_lines.append(line)
-
-    _flush()
-    return sections
-
-
 def select_relevant_rulebook_sections(
     question: str,
     rulebook_text: str,
     top_k: int = DEFAULT_LINKING_TOP_K_RULES,
     max_chars: int = DEFAULT_LINKING_RULEBOOK_MAX_CHARS,
 ) -> str:
-    """Select top-k rulebook Markdown sections via data-agnostic lexical overlap.
+    """Select top-k rulebook Markdown sections via smoothed corpus-IDF lexical scoring.
 
     Used as a zero-embedding fallback when ``SemanticVectorIndexer`` indexes columns only
-    (``index_rulebook=False``). Scores ``##`` / ``###`` sections by normalized unigram and
-    bigram overlap with ``question``, falling back to the leading core section when no
-    section overlaps.
+    (``index_rulebook=False``). Automatically down-weights ubiquitous terms across sections
+    via smoothed IDF without any hardcoded stopword list, falling back to the leading
+    section when no section overlaps.
     """
     if not rulebook_text or not rulebook_text.strip() or top_k <= 0 or max_chars <= 0:
         return ""
 
-    sections = _split_markdown_sections(rulebook_text)
+    preamble, md_sections = _split_markdown_sections(rulebook_text, include_h3=True)
+    sections: list[tuple[str, str]] = []
+    if preamble:
+        sections.append(("", preamble))
+    sections.extend(md_sections)
     if not sections:
         return ""
 
-    q_tokens = _extract_content_tokens(question)
+    q_tokens = _tokenize_terms(question)
     q_unigrams = set(q_tokens)
     q_bigrams = _make_bigrams(q_tokens)
 
+    tokenized_sections: list[tuple[list[str], list[str], str]] = []
+    doc_freq: dict[str, int] = {}
+    for heading, body in sections:
+        h_tokens = _tokenize_terms(heading)
+        b_tokens = _tokenize_terms(body)
+        tokenized_sections.append((h_tokens, b_tokens, body))
+        for tok in set(h_tokens) | set(b_tokens):
+            doc_freq[tok] = doc_freq.get(tok, 0) + 1
+
+    n_sections = len(tokenized_sections)
+
+    def _idf(token: str) -> float:
+        df = doc_freq.get(token, 0)
+        return math.log((n_sections + 1.0) / (df + 0.5)) + 0.1
+
     scored: list[tuple[float, int, str]] = []
-    for idx, (heading, body) in enumerate(sections):
+    for idx, (h_tokens, b_tokens, body) in enumerate(tokenized_sections):
         if not q_unigrams:
             scored.append((0.0, idx, body))
             continue
 
-        h_tokens = _extract_content_tokens(heading)
-        b_tokens = _extract_content_tokens(body)
         h_uni = set(h_tokens)
         b_uni = set(b_tokens)
         h_bi = _make_bigrams(h_tokens)
         b_bi = _make_bigrams(b_tokens)
 
         raw_score = (
-            2.5 * len(q_unigrams & h_uni)
-            + 4.0 * len(q_bigrams & h_bi)
-            + 1.0 * len(q_unigrams & b_uni)
-            + 2.5 * len(q_bigrams & b_bi)
+            2.0 * sum(_idf(t) for t in (q_unigrams & h_uni))
+            + 1.5 * sum(_idf(a) + _idf(b) for a, b in (q_bigrams & h_bi))
+            + 1.0 * sum(_idf(t) for t in (q_unigrams & b_uni))
+            + 1.5 * sum(_idf(a) + _idf(b) for a, b in (q_bigrams & b_bi))
         )
         length_norm = 1.0 + 0.15 * math.log1p(max(len(b_tokens), 1))
         final_score = raw_score / length_norm if raw_score > 0.0 else 0.0
@@ -569,7 +461,7 @@ def _format_grounded_values_block(
 
         val_escaped = val.replace("'", "''")
         lines.append(
-            f"- {col_disp} = '{val_escaped}' (matched \"{mention}\", score={score:.2f})"
+            f'- {col_disp} = \'{val_escaped}\' (khớp "{mention}", score={score:.2f})'
         )
         if len(lines) >= max_entries:
             break
@@ -667,13 +559,13 @@ class SchemaContextBuilder:
                 focused_cols.add(col_key)
                 vector_hits.append(dict(hit))
 
-        # 2. Single-pass value lookup for quoted phrases and filtered n-grams (sizes 4, 3, 2)
+        # 2. Single-pass value lookup for quoted phrases and alphabetic n-grams (sizes 4, 3, 2)
         if value_indexer is not None and question and question.strip():
             phrase_thresholds: dict[str, float] = {}
 
             for phrase in _QUOTED_PHRASE_RE.findall(question):
                 p_clean = phrase.strip()
-                if len(p_clean) < 2 or _PURE_NUMERIC_RE.match(p_clean):
+                if len(p_clean) < 2 or not _has_alphabetic_chars(p_clean):
                     continue
                 phrase_thresholds[p_clean] = min(
                     phrase_thresholds.get(p_clean, self.quoted_threshold),
@@ -689,15 +581,7 @@ class SchemaContextBuilder:
             for size in (4, 3, 2):
                 for idx in range(max(0, n_words - size + 1)):
                     ngram = " ".join(words[idx : idx + size]).strip()
-                    if len(ngram) < 2 or _PURE_NUMERIC_RE.match(ngram):
-                        continue
-                    norm_tokens = normalize_text(ngram).split()
-                    content_tokens = [
-                        t
-                        for t in norm_tokens
-                        if len(t) >= 2 and t not in _FUNCTION_STOPWORDS
-                    ]
-                    if not content_tokens:
+                    if len(ngram) < 2 or not _has_alphabetic_chars(ngram):
                         continue
                     if ngram not in phrase_thresholds:
                         phrase_thresholds[ngram] = self.value_threshold
@@ -841,40 +725,40 @@ class SchemaContextBuilder:
 
         # Static system prefix (identical across all questions of a business)
         system_parts: list[str] = [
-            _SYSTEM_BASE_INSTRUCTIONS,
+            SCHEMA_LINKING_SYSTEM_PROMPT,
             DATA_INSTRUCTION_SEPARATION_DIRECTIVE,
         ]
         if readme_notes and readme_notes.strip():
             system_parts.append(
-                f"Business Conventions (from README):\n{readme_notes.strip()}"
+                f"Quy ước nghiệp vụ (từ README):\n{readme_notes.strip()}"
             )
         if schema_in_system and ddl_text.strip():
-            system_parts.append(f"SQLite Schema:\n{ddl_text.strip()}")
+            system_parts.append(f"Lược đồ SQLite DDL:\n{ddl_text.strip()}")
 
         system_content = "\n\n".join(system_parts)
 
         # Dynamic per-question user message
         user_parts: list[str] = []
         if not schema_in_system and ddl_text.strip():
-            user_parts.append(f"SQLite Schema:\n{ddl_text.strip()}")
+            user_parts.append(f"Lược đồ SQLite DDL:\n{ddl_text.strip()}")
 
         grounded_block = _format_grounded_values_block(grounded_literals or [])
         if grounded_block:
-            user_parts.append(f"Grounded DB Values:\n{grounded_block}")
+            user_parts.append(f"Giá trị khớp trong CSDL:\n{grounded_block}")
 
         if rulebook_context and rulebook_context.strip():
             user_parts.append(
-                f"Relevant Business Rules:\n{rulebook_context.strip()}"
+                f"Quy tắc nghiệp vụ liên quan:\n{rulebook_context.strip()}"
             )
 
         if as_of_date is not None and str(as_of_date).strip():
-            user_parts.append(f"As-of Date: {str(as_of_date).strip()}")
+            user_parts.append(f"Ngày tham chiếu (as_of_date): {str(as_of_date).strip()}")
 
-        user_parts.append(f"Question: {question.strip()}")
+        user_parts.append(f"Câu hỏi: {question.strip()}")
 
         if reprompt_warning and reprompt_warning.strip():
             user_parts.append(
-                f"Correction Guidance:\n{reprompt_warning.strip()}"
+                f"Hướng dẫn chỉnh sửa:\n{reprompt_warning.strip()}"
             )
 
         user_content = "\n\n".join(user_parts)
@@ -931,6 +815,33 @@ class SchemaContextBuilder:
             )
         return ""
 
+    def _retrieve_readme_context(
+        self,
+        question: str,
+        vector_indexer: Any,
+        readme_notes: str,
+    ) -> str:
+        """Return filtered README notes, falling back to indexed README chunks when empty."""
+        if readme_notes:
+            return readme_notes
+        if (
+            vector_indexer is not None
+            and hasattr(vector_indexer, "search_readme")
+            and self._vector_index_has_doc_type(vector_indexer, "readme")
+        ):
+            readme_hits = vector_indexer.search_readme(question, top_k=self.top_k_readme)
+            chunks = [
+                str(hit.get("content", "")).strip()
+                for hit in readme_hits
+                if hit.get("content")
+            ]
+            if chunks:
+                return _truncate_text(
+                    "\n\n".join(chunks),
+                    DEFAULT_LINKING_README_MAX_CHARS,
+                )
+        return ""
+
     def build_variants(
         self,
         question: str,
@@ -968,26 +879,11 @@ class SchemaContextBuilder:
             and 0 < len(full_schema) <= self.small_db_max_cols
             and set(case_keys) == {"c", "e"}
         ):
-            fast_readme = readme_notes
-            if (
-                not fast_readme
-                and vector_indexer is not None
-                and hasattr(vector_indexer, "search_readme")
-                and self._vector_index_has_doc_type(vector_indexer, "readme")
-            ):
-                readme_hits = vector_indexer.search_readme(
-                    question, top_k=self.top_k_readme
-                )
-                chunks = [
-                    str(hit.get("content", "")).strip()
-                    for hit in readme_hits
-                    if hit.get("content")
-                ]
-                if chunks:
-                    fast_readme = _truncate_text(
-                        "\n\n".join(chunks),
-                        DEFAULT_LINKING_README_MAX_CHARS,
-                    )
+            fast_readme = self._retrieve_readme_context(
+                question=question,
+                vector_indexer=vector_indexer,
+                readme_notes=readme_notes,
+            )
             focused_ctx = self.retrieve_focused_context(
                 question=question,
                 value_indexer=value_indexer,
@@ -1043,33 +939,18 @@ class SchemaContextBuilder:
             focused_schema = set(focused_ctx.focused_cols) or set(full_schema)
 
         rule_ctx = ""
+        case_e_readme = readme_notes
         if "e" in case_keys:
             rule_ctx = self._retrieve_rulebook_context(
                 question=question,
                 vector_indexer=vector_indexer,
                 rulebook_text=rulebook_text,
             )
-
-        # Fallback: if business_readme was not passed directly, check indexed README chunks
-        case_e_readme = readme_notes
-        if (
-            "e" in case_keys
-            and not case_e_readme
-            and vector_indexer is not None
-            and hasattr(vector_indexer, "search_readme")
-            and self._vector_index_has_doc_type(vector_indexer, "readme")
-        ):
-            readme_hits = vector_indexer.search_readme(question, top_k=self.top_k_readme)
-            chunks = [
-                str(hit.get("content", "")).strip()
-                for hit in readme_hits
-                if hit.get("content")
-            ]
-            if chunks:
-                case_e_readme = _truncate_text(
-                    "\n\n".join(chunks),
-                    DEFAULT_LINKING_README_MAX_CHARS,
-                )
+            case_e_readme = self._retrieve_readme_context(
+                question=question,
+                vector_indexer=vector_indexer,
+                readme_notes=readme_notes,
+            )
 
         variants: list[SchemaVariant] = []
         for key in case_keys:
@@ -1139,60 +1020,6 @@ class SchemaContextBuilder:
             )
 
         return variants
-
-    def build_2_variants(
-        self,
-        question: str,
-        processed_metadata: dict[str, Any],
-        value_indexer: Any,
-        vector_indexer: Any,
-        raw_profile: dict[str, Any] | None = None,
-        as_of_date: str | None = None,
-        business_readme: str = "",
-        rulebook_text: str = "",
-        cases: str | list[str] | tuple[str, ...] | set[str] | None = None,
-        enable_small_db_fast_path: bool | None = None,
-    ) -> list[SchemaVariant]:
-        """Compatibility alias for build_variants."""
-        return self.build_variants(
-            question=question,
-            processed_metadata=processed_metadata,
-            value_indexer=value_indexer,
-            vector_indexer=vector_indexer,
-            raw_profile=raw_profile,
-            as_of_date=as_of_date,
-            business_readme=business_readme,
-            rulebook_text=rulebook_text,
-            cases=cases,
-            enable_small_db_fast_path=enable_small_db_fast_path,
-        )
-
-    def build_5_variants(
-        self,
-        question: str,
-        processed_metadata: dict[str, Any],
-        value_indexer: Any,
-        vector_indexer: Any,
-        raw_profile: dict[str, Any] | None = None,
-        as_of_date: str | None = None,
-        business_readme: str = "",
-        rulebook_text: str = "",
-        cases: str | list[str] | tuple[str, ...] | set[str] | None = None,
-        enable_small_db_fast_path: bool | None = None,
-    ) -> list[SchemaVariant]:
-        """Compatibility alias for build_variants."""
-        return self.build_variants(
-            question=question,
-            processed_metadata=processed_metadata,
-            value_indexer=value_indexer,
-            vector_indexer=vector_indexer,
-            raw_profile=raw_profile,
-            as_of_date=as_of_date,
-            business_readme=business_readme,
-            rulebook_text=rulebook_text,
-            cases=cases,
-            enable_small_db_fast_path=enable_small_db_fast_path,
-        )
 
 
 __all__ = [
