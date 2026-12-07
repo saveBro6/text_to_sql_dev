@@ -28,6 +28,8 @@ from zaic_2026_datamate.constants import (
     DEFAULT_LINKING_TOP_K_RULES,
     DEFAULT_LINKING_TOP_K_VALUE,
     DEFAULT_LINKING_TOP_K_VECTOR,
+    DEFAULT_LINKING_UNQUOTED_MIN_LEN_RATIO,
+    DEFAULT_LINKING_UNQUOTED_MIN_VALUE_LEN,
     DEFAULT_LINKING_VALUE_THRESHOLD,
     DEFAULT_SCHEMA_LINKING_CASES,
     DEFAULT_SMALL_DB_MAX_COLS,
@@ -469,6 +471,20 @@ def _format_grounded_values_block(
     return "\n".join(lines)
 
 
+def _passes_unquoted_length_guard(
+    phrase: str,
+    raw_val: str,
+    min_value_len: int = DEFAULT_LINKING_UNQUOTED_MIN_VALUE_LEN,
+    min_len_ratio: float = DEFAULT_LINKING_UNQUOTED_MIN_LEN_RATIO,
+) -> bool:
+    """Reject short partial-subset matches on unquoted n-grams."""
+    q_norm = normalize_text(phrase)
+    t_norm = normalize_text(raw_val)
+    if not q_norm or len(t_norm) < min_value_len:
+        return False
+    return (len(t_norm) / len(q_norm)) >= min_len_ratio
+
+
 class SchemaContextBuilder:
     """Constructs focused schema contexts and prefix-cached prompt variants."""
 
@@ -480,6 +496,8 @@ class SchemaContextBuilder:
         top_k_readme: int = DEFAULT_LINKING_TOP_K_README,
         value_threshold: float = DEFAULT_LINKING_VALUE_THRESHOLD,
         quoted_threshold: float = DEFAULT_LINKING_QUOTED_THRESHOLD,
+        unquoted_min_value_len: int = DEFAULT_LINKING_UNQUOTED_MIN_VALUE_LEN,
+        unquoted_min_len_ratio: float = DEFAULT_LINKING_UNQUOTED_MIN_LEN_RATIO,
         small_db_max_cols: int = DEFAULT_SMALL_DB_MAX_COLS,
         enable_small_db_fast_path: bool = True,
         prefer_unified_views: bool = True,
@@ -491,6 +509,8 @@ class SchemaContextBuilder:
         self.top_k_readme = int(top_k_readme)
         self.value_threshold = float(value_threshold)
         self.quoted_threshold = float(quoted_threshold)
+        self.unquoted_min_value_len = int(unquoted_min_value_len)
+        self.unquoted_min_len_ratio = float(unquoted_min_len_ratio)
         self.small_db_max_cols = int(small_db_max_cols)
         self.enable_small_db_fast_path = bool(enable_small_db_fast_path)
         self.prefer_unified_views = bool(prefer_unified_views)
@@ -559,58 +579,110 @@ class SchemaContextBuilder:
                 focused_cols.add(col_key)
                 vector_hits.append(dict(hit))
 
-        # 2. Single-pass value lookup for quoted phrases and alphabetic n-grams (sizes 4, 3, 2)
+        # 2. Value lookup: explicit quoted phrases + guarded non-overlapping n-grams (4, 3, 2)
         if value_indexer is not None and question and question.strip():
-            phrase_thresholds: dict[str, float] = {}
+            def _record_match(
+                mention: str,
+                active_cols: list[str],
+                raw_val: str,
+                score: float,
+            ) -> None:
+                focused_cols.update(active_cols)
+                primary_col = active_cols[0]
+                dedup_key = (mention.casefold(), primary_col, raw_val)
+                rounded_score = round(float(score), 4)
+                existing = grounded_map.get(dedup_key)
+                if existing is None or rounded_score > existing["score"]:
+                    grounded_map[dedup_key] = {
+                        "mention": mention,
+                        "canonical_value": raw_val,
+                        "column": primary_col,
+                        "all_columns": active_cols,
+                        "score": rounded_score,
+                    }
 
+            # 2a. Explicit quoted phrases (exempt from unquoted length guard & span suppression)
+            seen_quoted: set[str] = set()
             for phrase in _QUOTED_PHRASE_RE.findall(question):
                 p_clean = phrase.strip()
                 if len(p_clean) < 2 or not _has_alphabetic_chars(p_clean):
                     continue
-                phrase_thresholds[p_clean] = min(
-                    phrase_thresholds.get(p_clean, self.quoted_threshold),
-                    self.quoted_threshold,
-                )
-
-            raw_words = [
-                w.strip(_EDGE_PUNCT_CHARS)
-                for w in re.split(r"\s+", question.strip())
-            ]
-            words = [w for w in raw_words if w]
-            n_words = len(words)
-            for size in (4, 3, 2):
-                for idx in range(max(0, n_words - size + 1)):
-                    ngram = " ".join(words[idx : idx + size]).strip()
-                    if len(ngram) < 2 or not _has_alphabetic_chars(ngram):
-                        continue
-                    if ngram not in phrase_thresholds:
-                        phrase_thresholds[ngram] = self.value_threshold
-
-            for phrase, threshold in phrase_thresholds.items():
-                matches = _query_value_indexer(value_indexer, phrase, top_k=k_val)
-                for col_keys, raw_val, score in matches:
-                    if score < threshold:
+                p_key = p_clean.casefold()
+                if p_key in seen_quoted:
+                    continue
+                seen_quoted.add(p_key)
+                for col_keys, raw_val, score in _query_value_indexer(
+                    value_indexer, p_clean, top_k=k_val
+                ):
+                    if score < self.quoted_threshold:
                         continue
                     active_cols = [
                         c
                         for c in col_keys
                         if "." in c and c.split(".", 1)[0] not in suppressed
                     ]
-                    if not active_cols:
+                    if active_cols:
+                        _record_match(p_clean, active_cols, raw_val, score)
+
+            # 2b. Unquoted n-grams with length coverage guard and greedy span suppression
+            raw_words = [
+                w.strip(_EDGE_PUNCT_CHARS)
+                for w in re.split(r"\s+", question.strip())
+            ]
+            words = [w for w in raw_words if w]
+            n_words = len(words)
+            query_cache: dict[str, list[tuple[tuple[str, ...], str, float]]] = {}
+            unquoted_candidates: list[
+                tuple[float, int, int, str, list[str], str]
+            ] = []
+
+            for size in (4, 3, 2):
+                for idx in range(max(0, n_words - size + 1)):
+                    ngram = " ".join(words[idx : idx + size]).strip()
+                    if len(ngram) < 2 or not _has_alphabetic_chars(ngram):
                         continue
-                    focused_cols.update(active_cols)
-                    primary_col = active_cols[0]
-                    dedup_key = (phrase.casefold(), primary_col, raw_val)
-                    rounded_score = round(float(score), 4)
-                    existing = grounded_map.get(dedup_key)
-                    if existing is None or rounded_score > existing["score"]:
-                        grounded_map[dedup_key] = {
-                            "mention": phrase,
-                            "canonical_value": raw_val,
-                            "column": primary_col,
-                            "all_columns": active_cols,
-                            "score": rounded_score,
-                        }
+                    if ngram.casefold() in seen_quoted:
+                        continue
+                    if ngram not in query_cache:
+                        query_cache[ngram] = _query_value_indexer(
+                            value_indexer, ngram, top_k=k_val
+                        )
+                    for col_keys, raw_val, score in query_cache[ngram]:
+                        if score < self.value_threshold:
+                            continue
+                        if not _passes_unquoted_length_guard(
+                            ngram,
+                            raw_val,
+                            min_value_len=self.unquoted_min_value_len,
+                            min_len_ratio=self.unquoted_min_len_ratio,
+                        ):
+                            continue
+                        active_cols = [
+                            c
+                            for c in col_keys
+                            if "." in c and c.split(".", 1)[0] not in suppressed
+                        ]
+                        if active_cols:
+                            unquoted_candidates.append(
+                                (float(score), idx, idx + size, ngram, active_cols, raw_val)
+                            )
+
+            unquoted_candidates.sort(
+                key=lambda item: (-item[0], -(item[2] - item[1]), item[1], item[2])
+            )
+            accepted_spans: list[tuple[int, int]] = []
+            for score, start_idx, end_idx, ngram, active_cols, raw_val in unquoted_candidates:
+                is_shadowed = any(
+                    (acc_s, acc_e) != (start_idx, end_idx)
+                    and start_idx < acc_e
+                    and acc_s < end_idx
+                    for acc_s, acc_e in accepted_spans
+                )
+                if is_shadowed:
+                    continue
+                if (start_idx, end_idx) not in accepted_spans:
+                    accepted_spans.append((start_idx, end_idx))
+                _record_match(ngram, active_cols, raw_val, score)
 
         # 3. Lightweight 1-hop join seed between tables already present in focused_cols
         if focused_cols and (processed_metadata or raw_profile):

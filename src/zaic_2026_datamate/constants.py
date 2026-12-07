@@ -249,8 +249,10 @@ DEFAULT_LINKING_TOP_K_VECTOR: int = 12
 DEFAULT_LINKING_TOP_K_VALUE: int = 5
 DEFAULT_LINKING_TOP_K_RULES: int = 3
 DEFAULT_LINKING_TOP_K_README: int = 2
-DEFAULT_LINKING_VALUE_THRESHOLD: float = 0.78
+DEFAULT_LINKING_VALUE_THRESHOLD: float = 0.85
 DEFAULT_LINKING_QUOTED_THRESHOLD: float = 0.55
+DEFAULT_LINKING_UNQUOTED_MIN_VALUE_LEN: int = 4
+DEFAULT_LINKING_UNQUOTED_MIN_LEN_RATIO: float = 0.65
 DEFAULT_LINKING_MAX_GROUNDED_LITERALS: int = 10
 DEFAULT_LINKING_LITERAL_MISMATCH_THRESHOLD: float = 0.55
 DEFAULT_LINKING_VALUE_MISMATCH_THRESHOLD: float = 0.70
@@ -279,7 +281,8 @@ SCHEMA_LINKING_SYSTEM_PROMPT: str = (
     "1. CHỈ xuất ra câu truy vấn SQLite thuần (không bọc markdown ```sql, không giải thích, không bình luận).\n"
     '2. Luôn bọc tên bảng và tên cột trong dấu ngoặc kép (ví dụ: "TenBang"."TenCot").\n'
     "3. Dùng bí danh bảng ngắn gọn (ví dụ: AS T1, AS T2) và ghi rõ bí danh trước tên cột khi JOIN.\n"
-    "4. Dùng chính xác giá trị chuỗi chuẩn xuất hiện trong mẫu dữ liệu của lược đồ hoặc mục Giá trị khớp trong CSDL."
+    "4. Chỉ dùng giá trị chuẩn từ mẫu dữ liệu hoặc mục Giá trị khớp trong CSDL khi câu hỏi thực sự lọc theo thực thể đó "
+    "(đây là gợi ý chuẩn hóa chính tả, không bắt buộc lọc theo mọi giá trị liệt kê)."
 )
 
 SCHEMA_LINKING_RETRY_COLUMN_MISMATCH_TEMPLATE: str = (
@@ -334,6 +337,8 @@ __all__ = [
     "DEFAULT_LINKING_TOP_K_RULES",
     "DEFAULT_LINKING_TOP_K_VALUE",
     "DEFAULT_LINKING_TOP_K_VECTOR",
+    "DEFAULT_LINKING_UNQUOTED_MIN_LEN_RATIO",
+    "DEFAULT_LINKING_UNQUOTED_MIN_VALUE_LEN",
     "DEFAULT_LINKING_VALUE_MISMATCH_THRESHOLD",
     "DEFAULT_LINKING_VALUE_THRESHOLD",
     "DEFAULT_LOCAL_GPU_UTIL",

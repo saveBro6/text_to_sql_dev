@@ -959,3 +959,43 @@ def test_column_only_vector_index_skips_embedder_for_missing_doc_types() -> None
         assert embedder.encode_calls == build_calls
     finally:
         val_idx.close()
+
+
+def test_unquoted_value_grounding_guards_and_subspan_suppression() -> None:
+    """Verify length coverage guard and greedy span suppression on unquoted questions."""
+    metadata: dict[str, dict[str, Any]] = {
+        "items.name": _make_col_meta(
+            "items",
+            "name",
+            samples=["Thuốc lá Vinataba", "Thuốc lá Jet"],
+        ),
+        "items.unit": _make_col_meta(
+            "items",
+            "unit",
+            samples=["bao", "gói"],
+        ),
+    }
+    val_idx = HybridValueIndexer()
+    val_idx.build_index(metadata)
+    try:
+        builder = SchemaContextBuilder()
+
+        unquoted_ctx = builder.retrieve_focused_context(
+            question="thang 2/2026 mat hang Thuoc la Vinataba thu ve bao nhieu tien",
+            value_indexer=val_idx,
+            vector_indexer=None,
+            processed_metadata=metadata,
+        )
+        unquoted_vals = {g["canonical_value"] for g in unquoted_ctx.grounded_literals}
+        assert unquoted_vals == {"Thuốc lá Vinataba"}
+
+        quoted_ctx = builder.retrieve_focused_context(
+            question="Đơn vị tính 'bao' bán bao nhiêu?",
+            value_indexer=val_idx,
+            vector_indexer=None,
+            processed_metadata=metadata,
+        )
+        quoted_vals = {g["canonical_value"] for g in quoted_ctx.grounded_literals}
+        assert "bao" in quoted_vals
+    finally:
+        val_idx.close()
