@@ -402,13 +402,21 @@ def test_integration_real_ingested_db_copy(tmp_path: Path, db_filename: str) -> 
         for col in tbl["columns"].values():
             assert "llm_hint" not in col
 
-    # Verify all tables and views remain queryable with identical row counts
+    clean_report = profile["cleaning_report"]
+    # Verify all tables and views remain queryable with exact post-subtotal row counts
     conn = sqlite3.connect(work_db)
     try:
         cur = conn.cursor()
-        for name, _ in orig_entities:
+        for name, entity_type in orig_entities:
             cur.execute(f'SELECT COUNT(*) FROM "{name}";')
-            assert cur.fetchone()[0] == orig_counts[name]
+            new_count = cur.fetchone()[0]
+            if entity_type == "table":
+                removed = clean_report["tables"][name]["subtotal_rows_removed"]
+                assert new_count == orig_counts[name] - removed
+            elif clean_report["subtotal_rows_removed"] == 0:
+                assert new_count == orig_counts[name]
+            else:
+                assert new_count <= orig_counts[name]
     finally:
         conn.close()
 
@@ -571,4 +579,117 @@ def test_clean_infix_scaled_vietnamese_currencies(tmp_path: Path) -> None:
         ]
     finally:
         conn.close()
+
+
+def test_clean_drops_spreadsheet_subtotal_rows_and_preserves_views(
+    tmp_path: Path,
+) -> None:
+    """Verify subtotal rows (in text or coerced date cols) are dropped atomically and idempotently."""
+    n_regular = 20
+    sales_1 = pl.DataFrame(
+        {
+            "order_id": [f"ORD{i:04d}" for i in range(1, n_regular + 1)] + [None],
+            "date": [f"2026-04-{(i % 28) + 1:02d}" for i in range(n_regular)] + [None],
+            "item_name": ["Tổng hợp rau củ"]
+            + [f"Sản phẩm {i}" for i in range(2, n_regular + 1)]
+            + ["Tổng tháng 4/2026"],
+            "status": ["Đã hoàn thành"] * n_regular + [None],
+            "qty": [1] * n_regular + [None],
+            "amount": [10_000] * n_regular + [200_000],
+        }
+    )
+    sales_2 = pl.DataFrame(
+        {
+            "order_id": [f"ORD{i:04d}" for i in range(101, 101 + n_regular)] + [None],
+            "date": [f"{(i % 28) + 1:02d}/05/2026" for i in range(n_regular)]
+            + ["Tổng cộng"],
+            "item_name": [f"Sản phẩm {i}" for i in range(1, n_regular + 1)] + [None],
+            "status": ["Đã hoàn thành"] * n_regular + [None],
+            "qty": [2] * n_regular + [None],
+            "amount": ["20.000đ"] * n_regular + ["400.000đ"],
+        }
+    )
+    db_path = _make_db(
+        tmp_path,
+        "subtotal_cleanup",
+        {"sales_1": sales_1, "sales_2": sales_2},
+        create_views=True,
+    )
+
+    report = clean_database(db_path)
+    assert report["subtotal_rows_removed"] == 2
+    assert report["tables"]["sales_1"]["subtotal_rows_removed"] == 1
+    assert report["tables"]["sales_1"]["row_count"] == n_regular
+    assert report["tables"]["sales_2"]["subtotal_rows_removed"] == 1
+    assert report["tables"]["sales_2"]["row_count"] == n_regular
+
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.cursor()
+        # Unified view still exists and reflects cleaned base tables without double-counting
+        cur.execute('SELECT COUNT(*), SUM("amount") FROM "sales";')
+        total_rows, total_amount = cur.fetchone()
+        assert total_rows == 2 * n_regular
+        assert total_amount == (n_regular * 10_000) + (n_regular * 20_000)
+
+        # Real product starting with "Tổng hợp..." must be preserved
+        cur.execute(
+            'SELECT COUNT(*) FROM "sales" WHERE "item_name" = \'Tổng hợp rau củ\';'
+        )
+        assert cur.fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    # Second pass must be a strict no-op (idempotent)
+    second_report = clean_database(db_path)
+    assert second_report["tables_rebuilt"] == 0
+    assert second_report["subtotal_rows_removed"] == 0
+
+
+def test_clean_preserves_summary_only_kpi_and_cap_exceeded_tables(
+    tmp_path: Path,
+) -> None:
+    """Verify summary-only KPI tables and high-ratio matches are never wiped by subtotal removal."""
+    kpi_df = pl.DataFrame(
+        {
+            "period": [f"Tổng tháng {m}/2026" for m in range(1, 7)],
+            "orders": [100, 120, 130, 140, 150, 160],
+            "revenue": [1_000_000, 1_200_000, 1_300_000, 1_400_000, 1_500_000, 1_600_000],
+            "note": [None, None, None, None, None, None],
+        }
+    )
+    # 8 out of 50 rows (16% > 15% safety cap) match structural+lexical pattern with staggered NULLs
+    # so all 10 columns stay >= 90% non-null (in core_cols) and the 15% cap branch itself aborts removal
+    n_regular = 42
+    n_sub = 8
+    cap_cols: dict[str, list[object]] = {}
+    for c_idx in range(5):
+        t_vals: list[object] = [f"Item_{c_idx}"] * n_regular
+        n_vals: list[object] = [100] * n_regular
+        for r in range(n_sub):
+            keep_label = (r * 2) % 5
+            keep_other = (r * 2 + 1) % 5
+            if c_idx == keep_label:
+                t_vals.append("Tổng tháng 1/2026")
+                n_vals.append(999)
+            elif c_idx == keep_other:
+                t_vals.append("Meta")
+                n_vals.append(100)
+            else:
+                t_vals.append(None)
+                n_vals.append(None)
+        cap_cols[f"t{c_idx}"] = t_vals
+        cap_cols[f"n{c_idx}"] = n_vals
+    cap_df = pl.DataFrame(cap_cols)
+    db_path = _make_db(
+        tmp_path,
+        "subtotal_guards",
+        {"kpi": kpi_df, "capped": cap_df},
+        create_views=False,
+    )
+
+    report = clean_database(db_path)
+    assert report["subtotal_rows_removed"] == 0
+    assert report["tables"]["kpi"]["row_count"] == 6
+    assert report["tables"]["capped"]["row_count"] == n_regular + n_sub
 

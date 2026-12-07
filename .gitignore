@@ -14,3 +14,4 @@ docs/
 dataset/
 models/
 tmp*/
+logs/

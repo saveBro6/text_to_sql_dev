@@ -240,8 +240,8 @@ class VLLMEngine:
             model: Optional model identifier or local path. Defaults to DEFAULT_SUMMARY_MODEL
                 when mode='summarize' and DEFAULT_PROD_MODEL when mode='sql_gen'.
             mode: Engine operating mode ('summarize' disables ReasoningConfig and defaults
-                max_model_len to 8192; 'sql_gen' attaches JSON-SQL ReasoningConfig and defaults
-                max_model_len to 16384).
+                max_model_len to 8192; 'sql_gen' attaches <think>/</think> ReasoningConfig and
+                defaults max_model_len to 16384).
             gpu_memory_utilization: Optional fraction of GPU memory allocated to vLLM. Defaults to
                 DEFAULT_SUMMARY_GPU_UTIL when mode='summarize' and DEFAULT_PROD_GPU_UTIL when
                 mode='sql_gen'.
@@ -340,8 +340,8 @@ class VLLMEngine:
           - Strips any leaked <think>...</think> spans defensively.
 
         When effective mode is 'sql_gen':
-          - Preserves raw llm.generate(...) for structured JSON SQL output with ReasoningConfig
-            and optional thinking_token_budget (or uses llm.chat(...) if chat messages are given).
+          - Supports chat or text generation with <think>/</think> ReasoningConfig
+            and optional thinking_token_budget.
         """
         from vllm import SamplingParams
 
@@ -453,7 +453,7 @@ def create_engine(
     - Mode 'summarize' (default): DEFAULT_SUMMARY_MODEL (Qwen/Qwen3-1.7B),
       DEFAULT_SUMMARY_GPU_UTIL (0.75), max_model_len=8192, no ReasoningConfig, non-thinking chat.
     - Mode 'sql_gen': DEFAULT_PROD_MODEL (Qwen/Qwen3.5-9B) in production or DEFAULT_LOCAL_MODEL
-      (Qwen/Qwen3-1.7B) when local=True, max_model_len=16384, JSON-SQL ReasoningConfig enabled.
+      (Qwen/Qwen3-1.7B) when local=True, max_model_len=16384, <think>/</think> ReasoningConfig enabled.
     - Local mode (local=True): always uses DEFAULT_LOCAL_MODEL and DEFAULT_LOCAL_GPU_UTIL.
     """
     validated_mode = _validate_mode(mode)
