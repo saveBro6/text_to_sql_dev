@@ -23,16 +23,25 @@ import polars as pl
 from zaic_2026_datamate.constants import (
     ACCOUNTING_DASH_ZERO_REGEX,
     ACCOUNTING_PARENTHESES_REGEX,
+    DASH_DATE_NO_YEAR_REGEX,
     DASH_DATE_REGEX,
     DATE_NAME_TOKENS,
     DEFAULT_CLEAN_MIN_PARSE_RATIO,
     DEFAULT_CLEAN_PRECHECK_RATIO,
     DEFAULT_CLEAN_SAMPLE_SIZE,
+    DEFAULT_FFILL_DETAIL_NON_NULL_RATIO,
+    DEFAULT_FFILL_INT_ID_MIN_UNIQUE_RATIO,
+    DEFAULT_FFILL_LOCKSTEP_EQ_RATIO,
+    DEFAULT_FFILL_MAX_NULL_RATIO,
+    DEFAULT_FFILL_MIN_ANCHOR_COLS,
+    DEFAULT_FFILL_MIN_NULL_RATIO,
+    DEFAULT_FFILL_MIN_TABLE_ROWS,
     DEFAULT_SUBTOTAL_CORE_COL_MIN_RATIO,
     DEFAULT_SUBTOTAL_MAX_REMOVAL_RATIO,
     DEFAULT_SUBTOTAL_MIN_CORE_COLS,
     DEFAULT_SUBTOTAL_MIN_TABLE_ROWS,
     DEFAULT_SUBTOTAL_ROW_NULL_CORE_RATIO,
+    DEFAULT_UNLABELED_SUBTOTAL_MIN_TEXT_CORE_COLS,
     EN_DATE_ABBR_REGEX,
     EN_DATE_FULL_REGEX,
     EN_DATE_WEEKDAY_REGEX,
@@ -52,11 +61,13 @@ from zaic_2026_datamate.constants import (
     SCALED_BILLION_TY_REGEX,
     SCALED_MILLION_TR_REGEX,
     SCALED_THOUSAND_K_REGEX,
+    SLASH_DATE_NO_YEAR_REGEX,
     SLASH_DATE_REGEX,
     SLASH_DATE_SHORT_REGEX,
     SLASH_DATETIME_REGEX,
     STANDARD_THOUSAND_SEPARATOR_REGEX,
     SUBTOTAL_LABEL_REGEX,
+    TABLE_YEAR_REGEX,
     VN_DATE_ABBR_REGEX,
     VN_DATE_FULL_REGEX,
     VN_DATE_WEEKDAY_REGEX,
@@ -104,6 +115,8 @@ class TableCleanReport(TypedDict):
     row_count: int
     rebuilt: bool
     subtotal_rows_removed: int
+    blank_rows_removed: int
+    forward_filled_cells: int
     columns: dict[str, ColumnCleanResult]
 
 
@@ -114,6 +127,8 @@ class DatabaseCleanReport(TypedDict):
     tables_rebuilt: int
     columns_cleaned: int
     subtotal_rows_removed: int
+    blank_rows_removed: int
+    forward_filled_cells: int
     tables: dict[str, TableCleanReport]
 
 
@@ -177,21 +192,48 @@ def is_percent_sample(samples: list[str]) -> bool:
     return (hits / len(samples)) >= 0.5
 
 
+def _extract_year_from_table_name(table_name: str) -> int | None:
+    """Extract a unique 4-digit year (20xx) from a table/sheet name, or None if absent/ambiguous."""
+    if not table_name:
+        return None
+    years = set(TABLE_YEAR_REGEX.findall(table_name))
+    if len(years) == 1:
+        return int(next(iter(years)))
+    return None
+
+
+def _is_valid_day_month_pair(val: str, sep: str, is_mdy: bool = False) -> bool:
+    """Return True if a two-part numeric date token has valid day and month bounds."""
+    parts = val.split(sep)
+    if len(parts) != 2:
+        return False
+    try:
+        first, second = int(parts[0]), int(parts[1])
+    except ValueError:
+        return False
+    month, day = (first, second) if is_mdy else (second, first)
+    return 1 <= month <= 12 and 1 <= day <= 31
+
+
 def _detect_date_subtypes(
     samples: list[str],
     col_name: str = "",
-) -> tuple[set[str], float, bool]:
+    default_year: int | None = None,
+    is_mdy: bool = False,
+) -> tuple[set[str], float, bool, bool]:
     """Inspect sampled values against the date taxonomy.
 
     Returns:
-        Tuple of (matched_subtypes, match_ratio, allow_excel_serial).
+        Tuple of (matched_subtypes, match_ratio, allow_excel_serial, allow_no_year).
     """
     if not samples:
-        return set(), 0.0, False
+        return set(), 0.0, False, False
 
     explicit_subtypes: set[str] = set()
     explicit_hits = 0
     serial_values: list[int] = []
+    no_year_slash_hits = 0
+    no_year_dash_hits = 0
 
     for val in samples:
         if ISO_DATETIME_REGEX.match(val):
@@ -234,6 +276,14 @@ def _detect_date_subtypes(
             int_v = int(float(val))
             if EXCEL_SERIAL_MIN <= int_v <= EXCEL_SERIAL_MAX:
                 serial_values.append(int_v)
+        elif SLASH_DATE_NO_YEAR_REGEX.match(val) and _is_valid_day_month_pair(
+            val, "/", is_mdy=is_mdy
+        ):
+            no_year_slash_hits += 1
+        elif DASH_DATE_NO_YEAR_REGEX.match(val) and _is_valid_day_month_pair(
+            val, "-", is_mdy=is_mdy
+        ):
+            no_year_dash_hits += 1
 
     allow_excel_serial = False
     if serial_values:
@@ -258,7 +308,22 @@ def _detect_date_subtypes(
         subtypes.add("EXCEL_SERIAL")
         total_hits += len(serial_values)
 
-    return subtypes, total_hits / len(samples), allow_excel_serial
+    allow_no_year = False
+    no_year_total = no_year_slash_hits + no_year_dash_hits
+    if no_year_total > 0:
+        has_explicit_date_context = bool(explicit_subtypes) or allow_excel_serial
+        has_named_sheet_year_context = default_year is not None and bool(
+            extract_name_tokens(col_name) & DATE_NAME_TOKENS
+        )
+        if has_explicit_date_context or has_named_sheet_year_context:
+            allow_no_year = True
+            if no_year_slash_hits > 0:
+                subtypes.add("SLASH_DATE_NO_YEAR")
+            if no_year_dash_hits > 0:
+                subtypes.add("DASH_DATE_NO_YEAR")
+            total_hits += no_year_total
+
+    return subtypes, total_hits / len(samples), allow_excel_serial, allow_no_year
 
 
 def _detect_is_mdy(samples: list[str]) -> bool:
@@ -437,6 +502,7 @@ def _build_date_parse_expressions(
     col: pl.Expr,
     is_mdy: bool,
     allow_excel_serial: bool,
+    default_year: int | None = None,
 ) -> tuple[pl.Expr, pl.Expr]:
     """Construct vectorized Polars expressions returning (parsed_date, parsed_datetime)."""
     # 1. ISO datetime: YYYY-M-D[ T]H:MM(:SS)?(.fff)?
@@ -582,6 +648,33 @@ def _build_date_parse_expressions(
     dt_candidates = [iso_dt, slash_dt]
     date_candidates = [iso_d, slash_d, dash_d, vn_abbr_d, vn_full_d, en_d]
 
+    # 8b. Yearless slash/dash dates (d/m or d-m) using resolved sheet/column year
+    if default_year is not None:
+        year_lit = pl.lit(str(default_year))
+        slash_ny_parts = col.str.extract_groups(r"^(?P<a>\d{1,2})/(?P<b>\d{1,2})$")
+        slash_ny_d = pl.concat_str(
+            [
+                year_lit,
+                pl.lit("-"),
+                slash_ny_parts.struct.field("a" if is_mdy else "b").str.zfill(2),
+                pl.lit("-"),
+                slash_ny_parts.struct.field("b" if is_mdy else "a").str.zfill(2),
+            ]
+        ).str.to_date("%Y-%m-%d", strict=False)
+
+        dash_ny_parts = col.str.extract_groups(r"^(?P<a>\d{1,2})-(?P<b>\d{1,2})$")
+        dash_ny_d = pl.concat_str(
+            [
+                year_lit,
+                pl.lit("-"),
+                dash_ny_parts.struct.field("a" if is_mdy else "b").str.zfill(2),
+                pl.lit("-"),
+                dash_ny_parts.struct.field("b" if is_mdy else "a").str.zfill(2),
+            ]
+        ).str.to_date("%Y-%m-%d", strict=False)
+
+        date_candidates.extend([slash_ny_d, dash_ny_d])
+
     # 9. Excel serial date/datetime
     if allow_excel_serial:
         serial_f = (
@@ -724,13 +817,20 @@ class DatabaseCleaner:
             modified_tables: dict[str, tuple[pl.DataFrame, dict[str, str]]] = {}
             total_cols_cleaned = 0
             total_subtotal_removed = 0
+            total_blank_removed = 0
+            total_ffill_cells = 0
 
             for tbl_name in table_names:
                 orig_types = self._get_sqlite_column_types(conn, tbl_name)
                 df = self._read_table_df(conn, tbl_name)
-                cleaned_df, col_reports, table_modified, subtotal_removed = (
-                    self._clean_dataframe(df, orig_types)
-                )
+                (
+                    cleaned_df,
+                    col_reports,
+                    table_modified,
+                    subtotal_removed,
+                    blank_removed,
+                    ffill_cells,
+                ) = self._clean_dataframe(df, orig_types, table_name=tbl_name)
 
                 rebuilt = table_modified and df.width > 0
                 if rebuilt:
@@ -741,11 +841,15 @@ class DatabaseCleaner:
 
                 total_cols_cleaned += sum(1 for r in col_reports.values() if r["modified"])
                 total_subtotal_removed += subtotal_removed
+                total_blank_removed += blank_removed
+                total_ffill_cells += ffill_cells
                 tables_report[tbl_name] = {
                     "table_name": tbl_name,
                     "row_count": cleaned_df.height,
                     "rebuilt": rebuilt,
                     "subtotal_rows_removed": subtotal_removed,
+                    "blank_rows_removed": blank_removed,
+                    "forward_filled_cells": ffill_cells,
                     "columns": col_reports,
                 }
 
@@ -757,6 +861,8 @@ class DatabaseCleaner:
                 "tables_rebuilt": len(modified_tables),
                 "columns_cleaned": total_cols_cleaned,
                 "subtotal_rows_removed": total_subtotal_removed,
+                "blank_rows_removed": total_blank_removed,
+                "forward_filled_cells": total_ffill_cells,
                 "tables": tables_report,
             }
         finally:
@@ -792,8 +898,9 @@ class DatabaseCleaner:
         self,
         df: pl.DataFrame,
         orig_sqlite_types: dict[str, str],
-    ) -> tuple[pl.DataFrame, dict[str, ColumnCleanResult], bool, int]:
-        """Clean every column in a DataFrame, drop Excel subtotal rows, and report changes."""
+        table_name: str = "",
+    ) -> tuple[pl.DataFrame, dict[str, ColumnCleanResult], bool, int, int, int]:
+        """Clean columns, drop blank/subtotal rows, forward-fill grouped headers, and report changes."""
         new_series_list: list[pl.Series] = []
         col_reports: dict[str, ColumnCleanResult] = {}
         any_modified = False
@@ -802,7 +909,7 @@ class DatabaseCleaner:
             orig_series = df[col_name]
             orig_sql_type = orig_sqlite_types.get(col_name, "TEXT")
             cleaned_series, report = self._clean_single_column(
-                orig_series, col_name, orig_sql_type
+                orig_series, col_name, orig_sql_type, table_name=table_name
             )
             new_series_list.append(cleaned_series.alias(col_name))
             col_reports[col_name] = report
@@ -810,25 +917,60 @@ class DatabaseCleaner:
                 any_modified = True
 
         cleaned_df = pl.DataFrame(new_series_list) if new_series_list else df
-        cleaned_df, subtotal_removed = self._drop_subtotal_rows(df, cleaned_df)
+        raw_df_active, cleaned_df, blank_removed = self._drop_blank_rows(df, cleaned_df)
+        if blank_removed > 0:
+            any_modified = True
+
+        cleaned_df, subtotal_removed = self._drop_subtotal_rows(
+            raw_df_active, cleaned_df
+        )
         if subtotal_removed > 0:
             any_modified = True
-        return cleaned_df, col_reports, any_modified, subtotal_removed
+
+        cleaned_df, ffill_cells = self._forward_fill_grouped_rows(cleaned_df)
+        if ffill_cells > 0:
+            any_modified = True
+
+        return (
+            cleaned_df,
+            col_reports,
+            any_modified,
+            subtotal_removed,
+            blank_removed,
+            ffill_cells,
+        )
+
+    @staticmethod
+    def _drop_blank_rows(
+        raw_df: pl.DataFrame,
+        cleaned_df: pl.DataFrame,
+    ) -> tuple[pl.DataFrame, pl.DataFrame, int]:
+        """Drop completely empty (all-NULL) rows while keeping raw_df aligned."""
+        if cleaned_df.height == 0 or cleaned_df.width == 0:
+            return raw_df, cleaned_df, 0
+
+        blank_mask = cleaned_df.select(pl.all_horizontal(pl.all().is_null()).alias("b"))[
+            "b"
+        ]
+        removed_count = int(blank_mask.sum())
+        if removed_count == 0:
+            return raw_df, cleaned_df, 0
+
+        return raw_df.filter(~blank_mask), cleaned_df.filter(~blank_mask), removed_count
 
     @staticmethod
     def _drop_subtotal_rows(
         raw_df: pl.DataFrame,
         cleaned_df: pl.DataFrame,
     ) -> tuple[pl.DataFrame, int]:
-        """Detect and drop spreadsheet subtotal/summary rows using structural and lexical guards.
+        """Detect and drop labeled and unlabeled spreadsheet subtotal rows with strict guards.
 
-        A row is removed only when ALL of the following hold:
-        1. The table has enough rows and dense core columns (>= 90% non-null).
-        2. At least 60% of core columns (and >= 2 core columns) are NULL on the row.
-        3. At least one numeric column on the row is non-null.
-        4. At least one text column (checked on both cleaned text and pre-coercion raw strings)
-           matches a universal subtotal/summary label prefix.
-        5. Total matched rows do not exceed the defensive 15% table removal cap.
+        A row is removed when:
+        - Labeled subtotal: >= 60% of core columns (and >= 2) are NULL, >= 1 numeric column is
+          non-null, and >= 1 text column matches a subtotal/summary label prefix; OR
+        - Unlabeled subtotal: table has >= 2 dense non-numeric core columns, ALL non-numeric
+          columns in the table are NULL on the row, and >= 1 numeric column is non-null.
+        Total matched rows must not exceed the defensive 15% table removal cap.
         """
         n_rows = cleaned_df.height
         if (
@@ -891,18 +1033,38 @@ class DatabaseCleaner:
                     )["m"]
                 )
 
-        if not label_masks:
-            return cleaned_df, 0
+        if label_masks:
+            has_label_series = pl.DataFrame(
+                {f"m{i}": s for i, s in enumerate(label_masks)}
+            ).select(pl.any_horizontal(pl.all()).alias("has_label"))["has_label"]
+            labeled_mask = (
+                structural_df["sparse_core"]
+                & structural_df["has_numeric"]
+                & has_label_series
+            )
+        else:
+            labeled_mask = pl.Series("labeled", [False] * n_rows, dtype=pl.Boolean)
 
-        has_label_series = pl.DataFrame(
-            {f"m{i}": s for i, s in enumerate(label_masks)}
-        ).select(pl.any_horizontal(pl.all()).alias("has_label"))["has_label"]
+        non_numeric_cols = [
+            col for col in cleaned_df.columns if not cleaned_df[col].dtype.is_numeric()
+        ]
+        non_numeric_core_cols = [
+            col for col in core_cols if not cleaned_df[col].dtype.is_numeric()
+        ]
+        if (
+            len(non_numeric_core_cols) >= DEFAULT_UNLABELED_SUBTOTAL_MIN_TEXT_CORE_COLS
+            and non_numeric_cols
+        ):
+            all_non_numeric_null = cleaned_df.select(
+                pl.all_horizontal([pl.col(c).is_null() for c in non_numeric_cols]).alias(
+                    "all_nn_null"
+                )
+            )["all_nn_null"]
+            unlabeled_mask = all_non_numeric_null & structural_df["has_numeric"]
+        else:
+            unlabeled_mask = pl.Series("unlabeled", [False] * n_rows, dtype=pl.Boolean)
 
-        subtotal_mask = (
-            structural_df["sparse_core"]
-            & structural_df["has_numeric"]
-            & has_label_series
-        )
+        subtotal_mask = labeled_mask | unlabeled_mask
         removed_count = int(subtotal_mask.sum())
         if (
             removed_count == 0
@@ -912,11 +1074,119 @@ class DatabaseCleaner:
 
         return cleaned_df.filter(~subtotal_mask), removed_count
 
+    @staticmethod
+    def _forward_fill_grouped_rows(df: pl.DataFrame) -> tuple[pl.DataFrame, int]:
+        """Forward-fill merged/grouped Excel header columns onto child detail rows.
+
+        Detects a lockstep group of >= 2 columns sharing an identical (>= 99%) NULL
+        bitmap whose row 0 is non-null, accompanied by >= 1 dense detail column
+        (>= 95% non-null on the child rows). Fills eligible non-numeric (and ID-like
+        integer anchor) header columns strictly within each anchor group boundary
+        using ``first().over(group_id)`` so NULLs on header rows (e.g. walk-in
+        customers) never leak across orders and additive numeric columns are never
+        duplicated.
+        """
+        n_rows = df.height
+        if n_rows < DEFAULT_FFILL_MIN_TABLE_ROWS or df.width < 3:
+            return df, 0
+
+        candidates: list[tuple[str, pl.Series]] = []
+        for col in df.columns:
+            null_count = df[col].null_count()
+            null_ratio = null_count / n_rows
+            if (
+                DEFAULT_FFILL_MIN_NULL_RATIO <= null_ratio <= DEFAULT_FFILL_MAX_NULL_RATIO
+                and df[col][0] is not None
+            ):
+                candidates.append((col, df[col].is_null()))
+
+        if len(candidates) < DEFAULT_FFILL_MIN_ANCHOR_COLS:
+            return df, 0
+
+        best_group: list[str] = []
+        best_mask: pl.Series | None = None
+        for idx_i, (col_i, mask_i) in enumerate(candidates):
+            group = [col_i]
+            for idx_j, (col_j, mask_j) in enumerate(candidates):
+                if idx_i == idx_j:
+                    continue
+                eq_ratio = float((mask_i == mask_j).mean() or 0.0)
+                if eq_ratio >= DEFAULT_FFILL_LOCKSTEP_EQ_RATIO:
+                    group.append(col_j)
+            if len(group) > len(best_group):
+                best_group = group
+                best_mask = mask_i
+
+        if len(best_group) < DEFAULT_FFILL_MIN_ANCHOR_COLS or best_mask is None:
+            return df, 0
+
+        child_count = int(best_mask.sum())
+        if child_count == 0:
+            return df, 0
+
+        anchor_set = set(best_group)
+        has_dense_detail = any(
+            int((df[col].is_not_null() & best_mask).sum()) / child_count
+            >= DEFAULT_FFILL_DETAIL_NON_NULL_RATIO
+            for col in df.columns
+            if col not in anchor_set
+        )
+        if not has_dense_detail:
+            return df, 0
+
+        header_mask = ~best_mask
+        fill_cols: list[str] = []
+        for col in df.columns:
+            series = df[col]
+            null_on_children_ratio = int((series.is_null() & best_mask).sum()) / child_count
+            if null_on_children_ratio < DEFAULT_FFILL_LOCKSTEP_EQ_RATIO:
+                continue
+
+            header_non_null = series.filter(header_mask).drop_nulls()
+            if header_non_null.len() == 0:
+                continue
+
+            if series.dtype == pl.String:
+                fill_cols.append(col)
+            elif col in anchor_set and series.dtype.is_integer():
+                unique_ratio = header_non_null.n_unique() / header_non_null.len()
+                monetary_ratio = float(
+                    ((header_non_null % MONETARY_MULTIPLE_MODULO) == 0).mean() or 0.0
+                )
+                if (
+                    unique_ratio >= DEFAULT_FFILL_INT_ID_MIN_UNIQUE_RATIO
+                    and monetary_ratio < EXCEL_SERIAL_MONETARY_MAX_RATIO
+                ):
+                    fill_cols.append(col)
+
+        if not fill_cols:
+            return df, 0
+
+        before_nulls = {c: df[c].null_count() for c in fill_cols}
+        group_ids = header_mask.cast(pl.UInt32).cum_sum()
+        work_df = df.with_columns(
+            best_mask.alias("__anchor_null"),
+            group_ids.alias("__group_id"),
+        )
+        filled_df = work_df.with_columns(
+            [
+                pl.when(pl.col("__anchor_null") & pl.col(c).is_null())
+                .then(pl.col(c).first().over("__group_id"))
+                .otherwise(pl.col(c))
+                .alias(c)
+                for c in fill_cols
+            ]
+        ).drop(["__anchor_null", "__group_id"])
+
+        filled_cells = sum(before_nulls[c] - filled_df[c].null_count() for c in fill_cols)
+        return filled_df, int(filled_cells)
+
     def _clean_single_column(
         self,
         series: pl.Series,
         col_name: str,
         orig_sqlite_type: str,
+        table_name: str = "",
     ) -> tuple[pl.Series, ColumnCleanResult]:
         """Clean a single Polars Series according to date, numeric/currency, and text rules."""
         # Empty table or all-null column: keep as-is
@@ -1004,6 +1274,7 @@ class DatabaseCleaner:
             samples=non_sentinel_samples,
             col_name=col_name,
             orig_sqlite_type=orig_sqlite_type,
+            table_name=table_name,
         )
         if date_res is not None:
             return date_res
@@ -1106,19 +1377,28 @@ class DatabaseCleaner:
         samples: list[str],
         col_name: str,
         orig_sqlite_type: str,
+        table_name: str = "",
     ) -> tuple[pl.Series, ColumnCleanResult] | None:
         """Attempt full-column multi-format date/datetime parsing with strict coverage gate."""
         date_sentinels = NULL_SENTINEL_STRINGS | {"-"}
         clean_samples = [s for s in samples if s.lower() not in date_sentinels]
-        subtypes, ratio, allow_excel_serial = _detect_date_subtypes(
-            clean_samples, col_name=col_name
+        table_year = _extract_year_from_table_name(table_name)
+        is_mdy = _detect_is_mdy(clean_samples)
+        subtypes, ratio, allow_excel_serial, allow_no_year = _detect_date_subtypes(
+            clean_samples,
+            col_name=col_name,
+            default_year=table_year,
+            is_mdy=is_mdy,
         )
         if not subtypes or ratio < self.precheck_ratio:
             return None
 
-        is_mdy = _detect_is_mdy(clean_samples)
+        resolved_year: int | None = table_year if allow_no_year else None
         parsed_date_expr, parsed_dt_expr = _build_date_parse_expressions(
-            pl.col("s"), is_mdy=is_mdy, allow_excel_serial=allow_excel_serial
+            pl.col("s"),
+            is_mdy=is_mdy,
+            allow_excel_serial=allow_excel_serial,
+            default_year=resolved_year,
         )
 
         df_eval = pl.DataFrame({"s": normalized}).select(
@@ -1130,6 +1410,36 @@ class DatabaseCleaner:
                 & ~pl.col("s").str.to_lowercase().is_in(list(date_sentinels))
             ).alias("effective"),
         )
+
+        # If yearless dates are present without a sheet year, infer a unanimous year from full dates
+        if allow_no_year and resolved_year is None:
+            inferred_years = (
+                df_eval.select(
+                    pl.coalesce([pl.col("d").dt.year(), pl.col("dt").dt.year()]).alias(
+                        "yr"
+                    )
+                )["yr"]
+                .drop_nulls()
+                .unique()
+                .to_list()
+            )
+            if len(inferred_years) == 1:
+                resolved_year = int(inferred_years[0])
+                parsed_date_expr, parsed_dt_expr = _build_date_parse_expressions(
+                    pl.col("s"),
+                    is_mdy=is_mdy,
+                    allow_excel_serial=allow_excel_serial,
+                    default_year=resolved_year,
+                )
+                df_eval = pl.DataFrame({"s": normalized}).select(
+                    pl.col("s"),
+                    parsed_date_expr.alias("d"),
+                    parsed_dt_expr.alias("dt"),
+                    (
+                        pl.col("s").is_not_null()
+                        & ~pl.col("s").str.to_lowercase().is_in(list(date_sentinels))
+                    ).alias("effective"),
+                )
 
         effective_count = int(df_eval["effective"].sum())
         if effective_count == 0:

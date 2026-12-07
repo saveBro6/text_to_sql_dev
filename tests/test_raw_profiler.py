@@ -693,3 +693,115 @@ def test_clean_preserves_summary_only_kpi_and_cap_exceeded_tables(
     assert report["tables"]["kpi"]["row_count"] == 6
     assert report["tables"]["capped"]["row_count"] == n_regular + n_sub
 
+
+def test_clean_yearless_mixed_dates_and_fraction_guard(tmp_path: Path) -> None:
+    """Verify d/m yearless dates parse via sheet year without corrupting fraction columns."""
+    df = pl.DataFrame(
+        {
+            "ngay_lap": ["01/10/2025", "2/10", "3 thg 10 2025", "45934", "5-10"],
+            "ty_le": ["1/2", "3/4", "5/10", "2/5", "7/8"],
+        }
+    )
+    db_path = _make_db(
+        tmp_path,
+        "yearless_dates",
+        {"SoBanHang_Thang_10_2025": df},
+        create_views=False,
+    )
+
+    report = clean_database(db_path)
+    tbl_rep = report["tables"]["SoBanHang_Thang_10_2025"]
+    assert tbl_rep["columns"]["ngay_lap"]["target_format"] == "ISO_DATE"
+    assert tbl_rep["columns"]["ty_le"]["target_format"] == "TEXT"
+
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            'SELECT "ngay_lap", "ty_le" FROM "SoBanHang_Thang_10_2025"'
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert [r[0] for r in rows] == [
+        "2025-10-01",
+        "2025-10-02",
+        "2025-10-03",
+        "2025-10-04",
+        "2025-10-05",
+    ]
+    assert [r[1] for r in rows] == ["1/2", "3/4", "5/10", "2/5", "7/8"]
+    assert clean_database(db_path)["tables_rebuilt"] == 0
+
+
+def test_clean_forward_fill_grouped_order_rows_and_guards(tmp_path: Path) -> None:
+    """Verify lockstep grouped headers forward-fill per order without leaking or duplicating totals."""
+    df = pl.DataFrame(
+        {
+            "order_id": ["ORD1", None, "ORD2", None, "ORD3"],
+            "order_date": ["2025-07-01", None, "2025-07-02", None, "2025-07-03"],
+            "status": ["Done", None, "Done", None, "Done"],
+            "customer": ["Lan", None, None, None, "Minh"],
+            "shipping_fee": [30000, None, 25000, None, 20000],
+            "product": ["Item A", "Item B", "Item C", "Item D", "Item E"],
+            "amount": [100000, 50000, 80000, 40000, 60000],
+        }
+    )
+    db_path = _make_db(
+        tmp_path,
+        "grouped_orders",
+        {"order_lines": df},
+        create_views=False,
+    )
+
+    report = clean_database(db_path)
+    assert report["forward_filled_cells"] == 7
+
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            'SELECT "order_id", "order_date", "status", "customer", "shipping_fee" '
+            'FROM "order_lines"'
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert rows == [
+        ("ORD1", "2025-07-01", "Done", "Lan", 30000),
+        ("ORD1", "2025-07-01", "Done", "Lan", None),
+        ("ORD2", "2025-07-02", "Done", None, 25000),
+        ("ORD2", "2025-07-02", "Done", None, None),
+        ("ORD3", "2025-07-03", "Done", "Minh", 20000),
+    ]
+    second = clean_database(db_path)
+    assert second["tables_rebuilt"] == 0
+    assert second["forward_filled_cells"] == 0
+
+
+def test_clean_drops_blank_and_unlabeled_subtotal_rows(tmp_path: Path) -> None:
+    """Verify completely blank rows and unlabeled numeric-only subtotal rows are dropped."""
+    df = pl.DataFrame(
+        {
+            "order_id": [f"ORD{i}" for i in range(1, 10)] + [None, None, None],
+            "order_date": [f"2025-10-0{i}" for i in range(1, 10)] + [None, None, None],
+            "product": [f"SP{i}" for i in range(1, 10)] + [None, None, None],
+            "amount": [100000] * 9 + [900000, None, None],
+        }
+    )
+    db_path = _make_db(
+        tmp_path,
+        "unlabeled_subtotal",
+        {"sales_oct": df},
+        create_views=False,
+    )
+
+    report = clean_database(db_path)
+    assert report["subtotal_rows_removed"] == 1
+    assert report["blank_rows_removed"] == 2
+    assert report["tables"]["sales_oct"]["row_count"] == 9
+
+    second = clean_database(db_path)
+    assert second["tables_rebuilt"] == 0
+    assert second["subtotal_rows_removed"] == 0
+    assert second["blank_rows_removed"] == 0
+
+

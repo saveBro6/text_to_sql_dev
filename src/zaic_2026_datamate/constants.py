@@ -25,6 +25,14 @@ DEFAULT_SUBTOTAL_ROW_NULL_CORE_RATIO: float = 0.60
 DEFAULT_SUBTOTAL_MAX_REMOVAL_RATIO: float = 0.15
 DEFAULT_SUBTOTAL_MIN_TABLE_ROWS: int = 5
 DEFAULT_SUBTOTAL_MIN_CORE_COLS: int = 3
+DEFAULT_UNLABELED_SUBTOTAL_MIN_TEXT_CORE_COLS: int = 2
+DEFAULT_FFILL_MIN_TABLE_ROWS: int = 5
+DEFAULT_FFILL_MIN_NULL_RATIO: float = 0.01
+DEFAULT_FFILL_MAX_NULL_RATIO: float = 0.95
+DEFAULT_FFILL_LOCKSTEP_EQ_RATIO: float = 0.99
+DEFAULT_FFILL_DETAIL_NON_NULL_RATIO: float = 0.95
+DEFAULT_FFILL_MIN_ANCHOR_COLS: int = 2
+DEFAULT_FFILL_INT_ID_MIN_UNIQUE_RATIO: float = 0.50
 SUBTOTAL_LABEL_REGEX: re.Pattern[str] = re.compile(
     r"(?i)^(?:"
     r"tổng(?:\s+(?:cộng|tháng|quý|năm|tuần|ngày|tiền|doanh\s+thu|chi\s+phí|hợp))?"
@@ -79,7 +87,10 @@ SLASH_DATETIME_REGEX: re.Pattern[str] = re.compile(
     r"^\d{1,2}/\d{1,2}/\d{2,4}\s+\d{1,2}:\d{2}(?::\d{2})?$"
 )
 SLASH_DATE_SHORT_REGEX: re.Pattern[str] = re.compile(r"^\d{1,2}/\d{1,2}/\d{2}$")
+SLASH_DATE_NO_YEAR_REGEX: re.Pattern[str] = re.compile(r"^\d{1,2}/\d{1,2}$")
 DASH_DATE_REGEX: re.Pattern[str] = re.compile(r"^\d{1,2}-\d{1,2}-\d{2,4}$")
+DASH_DATE_NO_YEAR_REGEX: re.Pattern[str] = re.compile(r"^\d{1,2}-\d{1,2}$")
+TABLE_YEAR_REGEX: re.Pattern[str] = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
 VN_DATE_ABBR_REGEX: re.Pattern[str] = re.compile(
     r"^\d{1,2}\s+thg\s+\d{1,2}\s+\d{4}$",
     re.IGNORECASE,
