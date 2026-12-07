@@ -158,13 +158,13 @@ RANGE_ELIGIBLE_FORMATS: frozenset[str] = frozenset({
 
 # Shared LLM engine defaults
 DEFAULT_PROD_MODEL: str = "Qwen/Qwen3.5-9B"
-DEFAULT_LOCAL_MODEL: str = "Qwen/Qwen3-1.7B"
+DEFAULT_LOCAL_MODEL: str = "Qwen/Qwen3-1.7B-FP8"
 DEFAULT_PROD_GPU_UTIL: float = 0.70
 DEFAULT_LOCAL_GPU_UTIL: float = 0.75
 DEFAULT_QUANTIZATION: str | None = None
 
 # Summary LLM mode defaults
-DEFAULT_SUMMARY_MODEL: str = "Qwen/Qwen3-1.7B"
+DEFAULT_SUMMARY_MODEL: str = "Qwen/Qwen3-1.7B-FP8"
 DEFAULT_SUMMARY_GPU_UTIL: float = 0.75
 DEFAULT_SUMMARY_LLM_MAX_LENGTH: int = 8192
 DEFAULT_SUMMARY_MAX_TOKENS: int = 160
