@@ -251,7 +251,7 @@ class SQLValidator:
 
         try:
             parsed_statements = sqlglot.parse(cleaned, read="sqlite")
-        except sqlglot.errors.ParseError as exc:
+        except sqlglot.errors.SqlglotError as exc:
             return ValidationResult(
                 is_valid=False,
                 issues=[f"Lỗi cú pháp SQLite: {exc}"],

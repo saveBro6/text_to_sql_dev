@@ -117,6 +117,20 @@ def test_sql_validator_allows_safe_queries_and_blocks_writes_and_multistatement(
         assert not res.is_valid, f"Expected blocked SQL: {query}"
 
 
+def test_sql_validator_catches_sqlglot_token_error() -> None:
+    validator = SQLValidator()
+    # Unterminated quote / malformed backtick prose raises sqlglot.errors.TokenError
+    malformed_payloads = [
+        "SELECT 'unterminated string literal",
+        " `col_a` * `col_b` 'unterminated prose",
+    ]
+    for payload in malformed_payloads:
+        res = validator.validate(payload)
+        assert not res.is_valid
+        assert res.issues
+        assert "Lỗi cú pháp SQLite" in res.issues[0]
+
+
 def test_sqlite_executor_readonly_columns_timeout_and_truncation(tmp_path: Path) -> None:
     db_path = _create_sample_db(tmp_path)
     executor = SQLiteExecutor(db_path=db_path, timeout_seconds=5.0, max_rows=2)
