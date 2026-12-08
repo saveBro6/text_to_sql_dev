@@ -24,6 +24,7 @@ zaic-ingest = "zaic_2026_datamate.ingestion.cli:main"
 zaic-profile = "zaic_2026_datamate.profiling.cli:main"
 zaic-schema-link = "zaic_2026_datamate.schema_linking.cli:main"
 zaic-sql-gen = "zaic_2026_datamate.sql_generation.cli:main"
+zaic-eval = "zaic_2026_datamate:eval_main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]
