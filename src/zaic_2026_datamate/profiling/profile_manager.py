@@ -12,7 +12,6 @@ import contextlib
 import gc
 import json
 import os
-import re
 import sqlite3
 import tempfile
 import time
@@ -28,7 +27,11 @@ from zaic_2026_datamate.constants import (
     DEFAULT_VALUE_LOOKUP_THRESHOLD,
     PROFILE_CACHE_FORMAT_VERSION,
 )
-from zaic_2026_datamate.ingestion import ingest_business, resolve_split_paths
+from zaic_2026_datamate.ingestion import (
+    ingest_business,
+    resolve_biz_dir,
+    resolve_split_paths,
+)
 from zaic_2026_datamate.profiling.profile_summarizer import (
     LLMEngineProtocol,
     ProcessedColumnMetadata,
@@ -45,8 +48,6 @@ from zaic_2026_datamate.profiling.value_indexer import (
     ValueMatch,
 )
 from zaic_2026_datamate.profiling.vector_indexer import SemanticVectorIndexer
-
-_NUMERIC_SUFFIX_RE: re.Pattern[str] = re.compile(r"^(?:.+_)?(\d+)$")
 
 
 class CalendarArtifacts(TypedDict):
@@ -184,38 +185,6 @@ def _release_llm_engine(engine: Any) -> None:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             torch.cuda.ipc_collect()
-
-
-def resolve_biz_dir(data_dir: Path, biz_id: str) -> Path | None:
-    """Resolve a business directory by exact name or unambiguous numeric suffix.
-
-    Matches exact direct child directory names first (e.g. 'biz_101', 'dev_001').
-    When given a pure numeric identifier (e.g. '101' or '1'), scans actual
-    subdirectories in data_dir without hardcoding any dataset-specific prefix and
-    returns a match only when unambiguous.
-    """
-    cleaned = biz_id.strip()
-    if not cleaned or not data_dir.is_dir():
-        return None
-
-    base = data_dir.resolve()
-    exact = (base / cleaned).resolve()
-    if exact.is_dir() and exact.parent == base:
-        return exact
-
-    if cleaned.isdigit():
-        target_num = int(cleaned)
-        matches: list[Path] = []
-        for entry in sorted(base.iterdir(), key=lambda p: p.name):
-            if not entry.is_dir():
-                continue
-            match = _NUMERIC_SUFFIX_RE.match(entry.name)
-            if match and int(match.group(1)) == target_num:
-                matches.append(entry)
-        if len(matches) == 1:
-            return matches[0].resolve()
-
-    return None
 
 
 def _summarize_split_calendar(

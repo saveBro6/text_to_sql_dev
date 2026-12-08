@@ -3,76 +3,66 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from zaic_2026_datamate.ingestion.service import (
     DEFAULT_BASE_OUTPUT_DIR,
-    ingest_business,
     ingest_split,
 )
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the argument parser for CLI execution."""
+    """Build the argument parser for zaic-ingest."""
     parser = argparse.ArgumentParser(
         description="Ingest multi-format tabular data into SQLite databases."
     )
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument(
+    parser.add_argument(
         "--split",
         type=str,
-        help="Name or path of dataset split (e.g. 'train').",
+        default="train",
+        help="Dataset split name ('train', 'train_dev', 'public_test') or direct path (default: 'train').",
     )
-    group.add_argument(
-        "--business",
+    parser.add_argument(
+        "--biz-id",
+        "--biz_id",
+        dest="biz_id",
         type=str,
-        help="Path to a single business directory (e.g. 'dataset/train/data/biz_101').",
+        default=None,
+        help="Optional single business ID to ingest (e.g. 'biz_101', 'dev_001', or '101').",
     )
-
     parser.add_argument(
         "--output-dir",
         type=str,
         default=None,
         help=f"Target output directory (default: {DEFAULT_BASE_OUTPUT_DIR}/<split>).",
     )
-    parser.add_argument(
-        "--base-dir",
-        type=str,
-        default="dataset",
-        help="Base directory containing dataset splits (default: 'dataset').",
-    )
-    parser.add_argument(
-        "--no-views",
-        action="store_true",
-        help="Disable automatic generation of unified VIEWs for identical schemas.",
-    )
     return parser
 
 
-def main() -> None:
-    """CLI entrypoint."""
+def main(argv: list[str] | None = None) -> None:
+    """CLI entrypoint for zaic-ingest."""
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    create_views = not args.no_views
     out_dir = Path(args.output_dir) if args.output_dir else None
+    target_desc = (
+        f"{args.split} (biz_id={args.biz_id})" if args.biz_id else args.split
+    )
 
-    if args.business:
-        biz_path = Path(args.business)
-        print(f"Ingesting business: {biz_path} ...")
-        db_path = ingest_business(
-            biz_path, output_dir=out_dir, create_views=create_views
-        )
-        print(f"Done! Database generated at: {db_path}")
-    elif args.split:
-        print(f"Ingesting dataset split: {args.split} ...")
+    try:
+        print(f"Ingesting dataset split: {target_desc} ...")
         results = ingest_split(
             args.split,
-            base_dir=args.base_dir,
             output_dir=out_dir,
-            create_views=create_views,
+            biz_id=args.biz_id,
         )
-        print(f"Successfully ingested {len(results)} businesses for split '{args.split}'.")
+        print(
+            f"Successfully ingested {len(results)} business(es) for split '{args.split}'."
+        )
+    except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -11,9 +11,10 @@ import polars as pl
 import pytest
 
 from zaic_2026_datamate.constants import DEFAULT_BASE_OUTPUT_DIR
+from zaic_2026_datamate.ingestion.cli import main as ingest_cli_main
 from zaic_2026_datamate.ingestion.extractors import extract_csv, extract_sqlite
 from zaic_2026_datamate.ingestion.header_detector import detect_header_row
-from zaic_2026_datamate.ingestion.service import ingest_business
+from zaic_2026_datamate.ingestion.service import ingest_business, ingest_split
 from zaic_2026_datamate.ingestion.sql_utils import quote_ident
 from zaic_2026_datamate.ingestion.sqlite_sink import write_tables_to_sqlite
 from zaic_2026_datamate.ingestion.view_builder import (
@@ -278,3 +279,79 @@ def test_calendar_auto_discovery(tmp_path: Path) -> None:
         assert cur.fetchone()[0] > 0
     finally:
         conn.close()
+
+
+def _create_synthetic_split(tmp_path: Path) -> Path:
+    """Create a minimal synthetic dataset split with two businesses."""
+    base_dir = tmp_path / "dataset"
+    for biz_name in ("shop_001", "shop_002"):
+        biz_dir = base_dir / "train" / "data" / biz_name
+        biz_dir.mkdir(parents=True)
+        (biz_dir / "orders.csv").write_text(
+            "id,amount\n1,100\n2,200\n",
+            encoding="utf-8",
+        )
+    return base_dir
+
+
+def test_ingest_split_filters_by_biz_id(tmp_path: Path) -> None:
+    """Verify ingest_split supports exact and numeric-suffix biz_id filtering."""
+    base_dir = _create_synthetic_split(tmp_path)
+    out_dir = tmp_path / "out_exact"
+
+    res_exact = ingest_split(
+        "train", base_dir=base_dir, output_dir=out_dir, biz_id="shop_001"
+    )
+    assert list(res_exact.keys()) == ["shop_001"]
+    assert (out_dir / "shop_001.db").is_file()
+    assert not (out_dir / "shop_002.db").exists()
+
+    out_num = tmp_path / "out_num"
+    res_num = ingest_split("train", base_dir=base_dir, output_dir=out_num, biz_id="2")
+    assert list(res_num.keys()) == ["shop_002"]
+    assert (out_num / "shop_002.db").is_file()
+
+    with pytest.raises(FileNotFoundError, match="999"):
+        ingest_split("train", base_dir=base_dir, output_dir=out_num, biz_id="999")
+
+
+def test_ingest_cli_biz_id_options_and_minimal_flags(tmp_path: Path) -> None:
+    """Verify zaic-ingest CLI supports --split, --biz-id/--biz_id, --output-dir and rejects removed flags."""
+    base_dir = _create_synthetic_split(tmp_path)
+    split_path = base_dir / "train"
+    out_dir = tmp_path / "cli_out"
+
+    # --split direct path + --biz-id numeric suffix
+    ingest_cli_main(
+        [
+            "--split",
+            str(split_path),
+            "--output-dir",
+            str(out_dir),
+            "--biz-id",
+            "1",
+        ]
+    )
+    assert (out_dir / "shop_001.db").is_file()
+    assert not (out_dir / "shop_002.db").exists()
+
+    # --split + --biz_id alias
+    out_dir_2 = tmp_path / "cli_out_2"
+    ingest_cli_main(
+        [
+            "--split",
+            str(split_path),
+            "--output-dir",
+            str(out_dir_2),
+            "--biz_id",
+            "shop_002",
+        ]
+    )
+    assert (out_dir_2 / "shop_002.db").is_file()
+    assert not (out_dir_2 / "shop_001.db").exists()
+
+    # Removed redundant flags must be rejected by argparse
+    for removed_flag in ("--business", "--base-dir", "--no-views"):
+        with pytest.raises(SystemExit) as exc:
+            ingest_cli_main([removed_flag])
+        assert exc.value.code == 2

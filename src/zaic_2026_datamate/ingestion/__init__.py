@@ -11,6 +11,7 @@ from zaic_2026_datamate.ingestion.service import (
     DEFAULT_BASE_OUTPUT_DIR,
     ingest_business,
     ingest_split,
+    resolve_biz_dir,
     resolve_split_paths,
 )
 from zaic_2026_datamate.ingestion.sql_utils import quote_ident
@@ -35,6 +36,7 @@ __all__ = [
     "ingest_split",
     "polars_type_to_sqlite",
     "quote_ident",
+    "resolve_biz_dir",
     "resolve_split_paths",
     "token_common_prefix",
     "write_tables_to_sqlite",

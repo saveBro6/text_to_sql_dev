@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,8 @@ from zaic_2026_datamate.ingestion.extractors import (
     extract_csv,
 )
 from zaic_2026_datamate.ingestion.sqlite_sink import write_tables_to_sqlite
+
+_NUMERIC_SUFFIX_RE: re.Pattern[str] = re.compile(r"^(?:.+_)?(\d+)$")
 
 
 def infer_split_name(path: Path) -> str | None:
@@ -92,6 +95,38 @@ def resolve_split_paths(
     }
 
 
+def resolve_biz_dir(data_dir: Path, biz_id: str) -> Path | None:
+    """Resolve a business directory by exact name or unambiguous numeric suffix.
+
+    Matches exact direct child directory names first (e.g. 'biz_101', 'dev_001').
+    When given a pure numeric identifier (e.g. '101' or '1'), scans actual
+    subdirectories in data_dir without hardcoding any dataset-specific prefix and
+    returns a match only when unambiguous.
+    """
+    cleaned = biz_id.strip()
+    if not cleaned or not data_dir.is_dir():
+        return None
+
+    base = data_dir.resolve()
+    exact = (base / cleaned).resolve()
+    if exact.is_dir() and exact.parent == base:
+        return exact
+
+    if cleaned.isdigit():
+        target_num = int(cleaned)
+        matches: list[Path] = []
+        for entry in sorted(base.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir():
+                continue
+            match = _NUMERIC_SUFFIX_RE.match(entry.name)
+            if match and int(match.group(1)) == target_num:
+                matches.append(entry)
+        if len(matches) == 1:
+            return matches[0].resolve()
+
+    return None
+
+
 def ingest_business(
     business_dir: Path | str,
     output_dir: Path | str | None = None,
@@ -148,8 +183,9 @@ def ingest_split(
     output_dir: Path | str | None = None,
     create_views: bool = True,
     calendar_path: Path | str | None = None,
+    biz_id: str | None = None,
 ) -> dict[str, Path]:
-    """Ingest all businesses within a dataset split into SQLite databases.
+    """Ingest all (or one selected) businesses within a dataset split into SQLite databases.
 
     Args:
         split_name_or_path: Name of split ('train') or direct path to split directory.
@@ -157,6 +193,7 @@ def ingest_split(
         output_dir: Target output directory. Defaults to DEFAULT_BASE_OUTPUT_DIR/<split>.
         create_views: Whether to generate unified VIEWs for identical schemas.
         calendar_path: Optional path to calendar.csv file. Auto-discovered if omitted.
+        biz_id: Optional single business ID to ingest (e.g. 'biz_101', 'dev_001', or '101').
 
     Returns:
         Dictionary mapping business_id -> Path to created SQLite database.
@@ -176,10 +213,18 @@ def ingest_split(
         base_out / paths["split_dir"].name if output_dir is None else base_out
     )
 
-    biz_folders = sorted(
-        [p for p in data_dir.iterdir() if p.is_dir()],
-        key=lambda p: p.name,
-    )
+    if biz_id:
+        single_dir = resolve_biz_dir(data_dir, biz_id)
+        if single_dir is None or not single_dir.is_dir():
+            raise FileNotFoundError(
+                f"Business directory not found for '{biz_id}' in {data_dir}"
+            )
+        biz_folders = [single_dir]
+    else:
+        biz_folders = sorted(
+            [p for p in data_dir.iterdir() if p.is_dir()],
+            key=lambda p: p.name,
+        )
 
     results: dict[str, Path] = {}
     total = len(biz_folders)
