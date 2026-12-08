@@ -6,6 +6,7 @@ from zaic_2026_datamate.constants import SQL_GENERATION_SYSTEM_PROMPT
 from zaic_2026_datamate.schema_linking.task_aligned_linker import SchemaLinkingResult
 from zaic_2026_datamate.sql_generation.prompt_builder import (
     append_repair_turn,
+    build_date_anchors_block,
     build_sql_generation_messages,
     build_sql_system_prompt,
     extract_tier2_sample_values,
@@ -115,9 +116,8 @@ def test_tier2_unquotes_both_canonical_and_quoted_schemas_and_skips_empty() -> N
         in tier2
     )
     assert '"order_date" [ISO_DATE]' in tier2
-    # Max 6 samples for enum column with 8 distinct values
-    assert "'S6'" in tier2
-    assert "'S7'" not in tier2
+    # Default 10-sample cap renders all 8 distinct values of the enum column
+    assert "'S8'" in tier2
 
 
 def test_extract_tier2_sample_values_escapes_quotes_and_falls_back() -> None:
@@ -263,3 +263,21 @@ def test_append_repair_turn_strips_qwen35_prefilled_thinking_traces() -> None:
     )
     assert "Đang phân tích bảng Orders" not in turn_unclosed[2]["content"]
     assert turn_unclosed[2]["content"] == "(Đầu ra trước đó không đúng định dạng TYPE + SQL)"
+
+
+def test_build_date_anchors_block_boundaries_and_invalid() -> None:
+    """Verify month-end clamping, Q1 year rollover, and safe fallback on invalid dates."""
+    mar31 = build_date_anchors_block("2026-03-31")
+    assert "Hôm qua: 2026-03-30" in mar31
+    assert "Tuần này: 2026-03-30..2026-03-31" in mar31
+    assert "Tuần trước: 2026-03-23..2026-03-29" in mar31
+    assert "Tháng trước: 2026-02-01..2026-02-28 (cùng số ngày: 2026-02-01..2026-02-28)" in mar31
+    assert "Quý này: 2026-01-01..2026-03-31 | Quý trước: 2025-10-01..2025-12-31" in mar31
+
+    jan15 = build_date_anchors_block("2026-01-15")
+    assert "Tháng trước: 2025-12-01..2025-12-31 (cùng số ngày: 2025-12-01..2025-12-15)" in jan15
+    assert "Quý trước: 2025-10-01..2025-12-31" in jan15
+
+    assert build_date_anchors_block("") == ""
+    assert build_date_anchors_block("not-a-date") == ""
+

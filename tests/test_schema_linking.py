@@ -1146,3 +1146,45 @@ def test_temporal_unquoted_ngrams_do_not_pollute_grounded_literals() -> None:
         assert "Tổng tháng 4/2026" in quoted_vals
     finally:
         val_idx.close()
+
+
+def test_preserve_linking_keys_keeps_value_based_status_columns() -> None:
+    """Verify low-cardinality status columns are preserved regardless of column naming."""
+    linker = TaskAlignedSchemaLinker(llm_engine=None)
+    raw_profile = {
+        "tables": {
+            "SoBanHang": {
+                "columns": {
+                    "Mã đơn": {"sqlite_type": "TEXT", "data_format": "FIXED_CODE", "distinct_count": 500},
+                    "Kết quả": {
+                        "sqlite_type": "TEXT",
+                        "data_format": "STRING",
+                        "distinct_count": 4,
+                        "top_10_samples": {"Xong": 400, "Đã hủy": 50, "Đổi trả": 30, "Đang giao": 20},
+                    },
+                    "Ghi chú TT": {
+                        "sqlite_type": "TEXT",
+                        "data_format": "STRING",
+                        "distinct_count": 3,
+                        "top_10_samples": {"Thành công": 450, "khách hủy": 30, "trả hàng": 20},
+                    },
+                    "Tên hàng": {
+                        "sqlite_type": "TEXT",
+                        "data_format": "STRING",
+                        "distinct_count": 5,
+                        "top_10_samples": {"Cà phê": 200, "Trà đào": 150, "Sữa tươi": 100},
+                    },
+                    "Thành tiền": {"sqlite_type": "INTEGER", "data_format": "INTEGER", "distinct_count": 100},
+                }
+            }
+        }
+    }
+    preserved = linker.preserve_linking_keys(
+        linked_fields={"SoBanHang.Thành tiền"},
+        raw_profile=raw_profile,
+        processed_metadata={},
+    )
+    assert "SoBanHang.Kết quả" in preserved
+    assert "SoBanHang.Ghi chú TT" in preserved
+    assert "SoBanHang.Tên hàng" not in preserved
+

@@ -27,6 +27,10 @@ from zaic_2026_datamate.constants import (
     SCHEMA_LINKING_RETRY_COLUMN_MISMATCH_TEMPLATE,
     SCHEMA_LINKING_RETRY_GUIDANCE_TEMPLATE,
     SCHEMA_LINKING_RETRY_VALUE_MISMATCH_TEMPLATE,
+    STATUS_ENUM_MAX_DISTINCT,
+    STATUS_NAME_OR_SUMMARY_REGEX,
+    STATUS_VALUE_MIN_HITS,
+    STATUS_VALUE_REGEX,
 )
 from zaic_2026_datamate.profiling.profile_manager import (
     ProfilingResult,
@@ -316,6 +320,60 @@ class TaskAlignedSchemaLinker:
 
         return [(c1, c2, cont) for (c1, c2), cont in edges_map.items()]
 
+    @staticmethod
+    def is_status_column(
+        col_name: str,
+        col_meta: dict[str, Any],
+        raw_col_meta: dict[str, Any] | None = None,
+    ) -> bool:
+        """Detect low-cardinality transaction status columns using value-based and semantic signals."""
+        raw_meta = raw_col_meta if isinstance(raw_col_meta, dict) else {}
+        data_format = str(
+            col_meta.get("data_format") or raw_meta.get("data_format") or ""
+        ).upper()
+        if data_format in {"INTEGER", "REAL", "ISO_DATE", "ISO_DATETIME", "EMPTY"}:
+            return False
+
+        distinct_raw = col_meta.get("distinct_count")
+        if distinct_raw is None:
+            distinct_raw = raw_meta.get("distinct_count")
+        if not isinstance(distinct_raw, (int, float)):
+            return False
+        distinct_count = int(distinct_raw)
+        if not (2 <= distinct_count <= STATUS_ENUM_MAX_DISTINCT):
+            return False
+
+        values: list[str] = []
+        top_samples = col_meta.get("top_10_samples") or raw_meta.get("top_10_samples")
+        if isinstance(top_samples, dict) and top_samples:
+            values = [str(k) for k in top_samples if k is not None]
+        else:
+            sample_vals = col_meta.get("sample_values") or raw_meta.get("sample_values")
+            if isinstance(sample_vals, (list, tuple)):
+                values = [str(v) for v in sample_vals if v is not None]
+
+        if not values:
+            return False
+
+        hits = sum(1 for val in values if STATUS_VALUE_REGEX.search(val))
+        if hits >= STATUS_VALUE_MIN_HITS:
+            return True
+
+        if hits >= 1:
+            summary_text = " ".join(
+                str(part)
+                for part in (
+                    col_name,
+                    col_meta.get("minimal_profile") or "",
+                    col_meta.get("maximal_profile") or "",
+                )
+                if part
+            )
+            if STATUS_NAME_OR_SUMMARY_REGEX.search(summary_text):
+                return True
+
+        return False
+
     def preserve_linking_keys(
         self,
         linked_fields: set[str],
@@ -456,12 +514,18 @@ class TaskAlignedSchemaLinker:
                     table_cols[cname] = meta
 
             raw_t_info = raw_tables.get(tbl)
-            if isinstance(raw_t_info, dict) and isinstance(raw_t_info.get("columns"), dict):
-                for cname, c_stats in raw_t_info["columns"].items():
-                    if cname not in table_cols and isinstance(c_stats, dict):
-                        table_cols[cname] = c_stats
+            raw_t_cols = (
+                raw_t_info["columns"]
+                if isinstance(raw_t_info, dict)
+                and isinstance(raw_t_info.get("columns"), dict)
+                else {}
+            )
+            for cname, c_stats in raw_t_cols.items():
+                if cname not in table_cols and isinstance(c_stats, dict):
+                    table_cols[cname] = c_stats
 
             for col_name, col_meta in table_cols.items():
+                raw_col_meta = raw_t_cols.get(col_name)
                 data_format = str(col_meta.get("data_format") or "").upper()
                 sqlite_type = str(col_meta.get("sqlite_type") or "").upper()
                 is_unique = col_meta.get("is_unique") is True
@@ -481,6 +545,10 @@ class TaskAlignedSchemaLinker:
                     continue
 
                 if self.is_candidate_key_column(col_name, tbl):
+                    final_schema.add(f"{tbl}.{col_name}")
+                    continue
+
+                if self.is_status_column(col_name, col_meta, raw_col_meta):
                     final_schema.add(f"{tbl}.{col_name}")
 
         return final_schema

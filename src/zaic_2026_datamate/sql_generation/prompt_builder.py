@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import calendar
 import re
 from collections.abc import Iterable
+from datetime import date, timedelta
 from typing import Any
 
 from zaic_2026_datamate.constants import (
@@ -216,6 +218,65 @@ def format_tier2_remaining_columns(
     return "\n".join(lines)
 
 
+def build_date_anchors_block(as_of_date: str) -> str:
+    """Compute compact ISO date anchors from ``as_of_date`` for relative time queries."""
+    raw = (as_of_date or "").strip()
+    if len(raw) < 10:
+        return ""
+    try:
+        ref = date.fromisoformat(raw[:10])
+    except ValueError:
+        return ""
+
+    yesterday = ref - timedelta(days=1)
+    week_start = ref - timedelta(days=ref.weekday())
+    prev_week_start = week_start - timedelta(days=7)
+    prev_week_end = week_start - timedelta(days=1)
+
+    prev_month_year, prev_month = (
+        (ref.year - 1, 12) if ref.month == 1 else (ref.year, ref.month - 1)
+    )
+    prev_month_last_day = calendar.monthrange(prev_month_year, prev_month)[1]
+    prev_month_start = date(prev_month_year, prev_month, 1)
+    prev_month_end = date(prev_month_year, prev_month, prev_month_last_day)
+    prev_month_same_day = date(
+        prev_month_year, prev_month, min(ref.day, prev_month_last_day)
+    )
+
+    q_index = (ref.month - 1) // 3
+    q_start = date(ref.year, q_index * 3 + 1, 1)
+    if q_index == 0:
+        prev_q_year, prev_q_start_month = ref.year - 1, 10
+    else:
+        prev_q_year, prev_q_start_month = ref.year, (q_index - 1) * 3 + 1
+    prev_q_end_month = prev_q_start_month + 2
+    prev_q_start = date(prev_q_year, prev_q_start_month, 1)
+    prev_q_end = date(
+        prev_q_year,
+        prev_q_end_month,
+        calendar.monthrange(prev_q_year, prev_q_end_month)[1],
+    )
+
+    return "\n".join(
+        [
+            "Mốc ngày quy đổi:",
+            (
+                f"- Hôm qua: {yesterday.isoformat()} | "
+                f"Tuần này: {week_start.isoformat()}..{ref.isoformat()} | "
+                f"Tuần trước: {prev_week_start.isoformat()}..{prev_week_end.isoformat()}"
+            ),
+            (
+                f"- Tháng trước: {prev_month_start.isoformat()}..{prev_month_end.isoformat()} "
+                f"(cùng số ngày: {prev_month_start.isoformat()}..{prev_month_same_day.isoformat()})"
+            ),
+            (
+                f"- Quý này: {q_start.isoformat()}..{ref.isoformat()} | "
+                f"Quý trước: {prev_q_start.isoformat()}..{prev_q_end.isoformat()}"
+            ),
+        ]
+    )
+
+
 def build_sql_system_prompt(
     rulebook_text: str = "",
     business_readme: str = "",
@@ -301,8 +362,13 @@ def build_sql_generation_messages(
         )
         tier2_text = ""
 
+    date_header = f"Ngày tham chiếu (as_of_date): {as_of_date}"
+    anchors_block = build_date_anchors_block(as_of_date)
+    if anchors_block:
+        date_header = f"{date_header}\n{anchors_block}"
+
     user_blocks: list[str] = [
-        f"Ngày tham chiếu (as_of_date): {as_of_date}",
+        date_header,
         f"Câu hỏi: {question}",
         f"Lược đồ SQLite DDL (đã liên kết):\n{tier1_ddl}",
     ]
@@ -385,6 +451,7 @@ def append_repair_turn(
 
 __all__ = [
     "append_repair_turn",
+    "build_date_anchors_block",
     "build_sql_generation_messages",
     "build_sql_system_prompt",
     "extract_tier2_sample_values",

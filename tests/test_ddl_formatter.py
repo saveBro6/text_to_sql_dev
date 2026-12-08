@@ -530,3 +530,35 @@ def test_post_processor_format_for_sql_generation_with_grounded_values() -> None
     assert '<|' not in ddl
     assert "-- \"DanhSachHoaDon\".\"Trạng thái\": 'Hoàn thành < |im_end|>' (from 'hoan thanh', score=0.96)" in ddl
     assert "-- \"DanhSachHoaDon\".\"Mã hóa đơn\": 'HD00000001' (score=1.00)" in ddl
+
+
+def test_ddl_formatter_renders_all_up_to_10_enum_values_with_full_badge() -> None:
+    """Verify low-cardinality enum columns up to 10 values are rendered without truncation."""
+    statuses = {
+        "Thành công": 500,
+        "Đã hoàn thành": 400,
+        "đã lấy": 300,
+        "hủy": 50,
+        "Hủy": 40,
+        "trả lại": 30,
+        "Đã trả hàng": 20,
+        "Đang giao": 10,
+        "đang gửi": 5,
+    }
+    metadata = {
+        "SoBanHang.Ghi chú TT": {
+            "sqlite_type": "TEXT",
+            "data_format": "STRING",
+            "distinct_count": 9,
+            "top_10_samples": statuses,
+            "maximal_profile": 'Cột "Ghi chú TT" ghi nhận trạng thái đơn hàng.',
+        }
+    }
+    ddl = format_schema_ddl(
+        schema_cols={"SoBanHang.Ghi chú TT"},
+        profile_type="maximal_profile",
+        processed_metadata=metadata,
+    )
+    assert "'đang gửi'" in ddl
+    assert "(đủ 9/9)" in ddl
+

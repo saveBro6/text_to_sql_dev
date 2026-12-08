@@ -602,7 +602,18 @@ def format_schema_ddl(
                 lines.append(f"  {quoted_col} {col_type}{comma}")
 
             if is_maximal and sample_values:
-                lines.append(f"  -- Values: {', '.join(sample_values)}")
+                distinct_val = col_meta.get("distinct_count")
+                if distinct_val is None and isinstance(raw_col_meta, dict):
+                    distinct_val = raw_col_meta.get("distinct_count")
+                values_line = f"  -- Values: {', '.join(sample_values)}"
+                if (
+                    isinstance(distinct_val, (int, float))
+                    and 1 < int(distinct_val) <= max_samples
+                    and len(sample_values) == int(distinct_val)
+                ):
+                    dc_int = int(distinct_val)
+                    values_line = f"{values_line} (đủ {dc_int}/{dc_int})"
+                lines.append(values_line)
 
         lines.append(");")
         table_blocks.append("\n".join(lines))

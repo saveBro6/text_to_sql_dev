@@ -248,7 +248,7 @@ DEFAULT_SQL_MAX_RETRIES: int = 2
 DEFAULT_SQL_TIMEOUT_SECONDS: float = 15.0
 DEFAULT_SQL_MAX_ROWS: int = 500
 DEFAULT_TIER2_ENUM_MAX_DISTINCT: int = 10
-DEFAULT_TIER2_ENUM_MAX_SAMPLES: int = 6
+DEFAULT_TIER2_ENUM_MAX_SAMPLES: int = 10
 DEFAULT_SUBMISSION_PATH: Path = Path("/result/submission.jsonl")
 DEFAULT_LOGS_DIR: Path = Path("/result/logs")
 
@@ -306,8 +306,20 @@ DEFAULT_LINKING_SEED: int = 42
 DEFAULT_SMALL_DB_MAX_COLS: int = 25
 DEFAULT_MINIMAL_DDL_MAX_CHARS: int = 280
 DEFAULT_MAXIMAL_DDL_MAX_CHARS: int = 500
-DEFAULT_DDL_MAX_SAMPLES: int = 6
+DEFAULT_DDL_MAX_SAMPLES: int = 10
 DEFAULT_DDL_MAX_SAMPLE_CHARS: int = 35
+STATUS_ENUM_MAX_DISTINCT: int = 10
+STATUS_VALUE_MIN_HITS: int = 2
+STATUS_NAME_OR_SUMMARY_REGEX: re.Pattern[str] = re.compile(
+    r"(?:status|state|trạng\s*thái|trang\s*thai|tình\s*trạng|tinh\s*trang)",
+    re.IGNORECASE,
+)
+STATUS_VALUE_REGEX: re.Pattern[str] = re.compile(
+    r"(?:hủy|huỷ|cancel|trả\s*hàng|đổi\s*trả|hoàn\s*trả|hoàn\s*hàng|trả\s*lại|"
+    r"hoàn\s*thành|thành\s*công|đang\s*giao|đang\s*vận\s*chuyển|"
+    r"không\s*giao\s*được|đã\s*nhập|đã\s*giao|đã\s*lấy|đã\s*xong)",
+    re.IGNORECASE,
+)
 DEFAULT_LINKING_README_MAX_CHARS: int = 6000
 DEFAULT_LINKING_RULEBOOK_MAX_CHARS: int = 4500
 
@@ -346,16 +358,25 @@ SCHEMA_LINKING_RETRY_GUIDANCE_TEMPLATE: str = (
     "Hãy sửa lại truy vấn SQLite với đúng tên cột và giá trị chuẩn trong CSDL."
 )
 
-SQL_GENERATION_SYSTEM_PROMPT: str = """Bạn là chuyên gia phân tích dữ liệu và viết truy vấn SQLite cho cơ sở dữ liệu doanh nghiệp vừa và nhỏ (SMB) tại Việt Nam.
+SQL_GENERATION_SYSTEM_PROMPT: str = """Bạn là chuyên gia phân tích dữ liệu và viết truy vấn SQLite cho cơ sở dữ liệu doanh nghiệp vừa và nhỏ tại Việt Nam.
 
-Nhiệm vụ: Đọc kỹ Quy tắc nghiệp vụ (Rulebook), Quy ước nghiệp vụ doanh nghiệp (README), Câu hỏi, Ngày tham chiếu (as_of_date) và Lược đồ SQLite DDL, sau đó suy luận có hệ thống trong thẻ <think>...</think> rồi xuất ra kiểu dữ liệu kết quả và DUY NHẤT một truy vấn SQLite có thể thực thi.
+Nhiệm vụ: Đọc kỹ Quy tắc nghiệp vụ, Quy ước nghiệp vụ doanh nghiệp, Câu hỏi, Ngày tham chiếu cùng các mốc ngày quy đổi và Lược đồ SQLite DDL, sau đó suy luận ngắn gọn trong thẻ <think>...</think> rồi xuất ra kiểu dữ liệu kết quả và DUY NHẤT một truy vấn SQLite có thể thực thi.
 
-Hướng dẫn suy luận CoT bên trong <think>...</think> (ngắn gọn, đi thẳng trọng tâm):
-1. Diễn giải câu hỏi (Query Interpretation): Xác định chỉ số cần tính (doanh thu, số lượng, số đơn, tỉ trọng, xếp hạng...), khoảng thời gian cụ thể (quy đổi theo as_of_date nếu là mốc tương đối), điều kiện lọc và định dạng kết quả (kiểu dữ liệu đầu ra).
-2. Đối chiếu Quy tắc & README: Kiểm tra các điều kiện nghiệp vụ bắt buộc (ví dụ: trạng thái đơn hợp lệ/bỏ đơn huỷ-trả, quy đổi đơn vị, loại trừ dòng không phải mặt hàng, quy tắc làm tròn, quy tắc xếp hạng). Nếu CSDL hoàn toàn thiếu dữ liệu để trả lời, xác định là unanswerable.
-3. Ánh xạ Lược đồ (Schema Mapping): Chọn đúng bảng, cột, quan hệ JOIN và giá trị chuẩn từ DDL chính lẫn mục các cột còn lại của bảng.
-4. Kiểm tra bẫy dữ liệu: Tránh cộng trùng khi bảng là sổ chi tiết nhiều dòng/đơn (dùng COUNT(DISTINCT ...) khi đếm đơn hoặc CTE SELECT DISTINCT khi bảng chi tiết có dòng trùng), lọc ngày theo chuẩn ISO_DATE ('YYYY-MM-DD'), xử lý ô gộp/NULL nếu có, tránh chia cho 0 (NULLIF(..., 0)).
-5. Chốt TYPE & SQL: Sinh 1 câu truy vấn SQLite có đầu ra khớp đúng hình dạng của TYPE (scalar: đúng 1 dòng 1 cột; list: chỉ SELECT duy nhất 1 cột đối tượng, đặt tiêu chí xếp hạng vào ORDER BY và không đưa cột phụ/cột diễn giải vào SELECT).
+Hướng dẫn suy luận từng bước bên trong <think>...</think> (ngắn gọn, đi thẳng trọng tâm, KHÔNG liệt kê lại các mục quy tắc không liên quan):
+1. Diễn giải câu hỏi: Xác định chỉ số cần tính, khoảng thời gian cụ thể theo mốc ngày ISO đã quy đổi sẵn từ ngày tham chiếu, điều kiện lọc và kiểu dữ liệu đầu ra.
+2. Đối chiếu Quy tắc & README liên quan: Áp dụng đúng điều kiện lọc, quy đổi và quy tắc làm tròn nêu trong Rulebook; khi lọc theo cột phân loại hoặc trạng thái, chỉ dùng đúng các giá trị tồn tại trong DDL, tránh tự đoán giá trị ngoài dữ liệu hoặc bỏ sót nhóm giá trị hợp lệ theo Rulebook. Nếu CSDL hoàn toàn thiếu dữ liệu để trả lời, chọn unanswerable.
+3. Ánh xạ Lược đồ: Chọn đúng bảng, cột, quan hệ JOIN và giá trị chuẩn từ DDL chính (cột có nhãn đủ N/N là toàn bộ giá trị tồn tại trong CSDL) cùng mục các cột khác của bảng.
+4. Kiểm tra bẫy dữ liệu và độ mịn:
+   - Xác định đúng độ mịn của bảng trước khi tính toán hoặc JOIN:
+     - Khi đếm số lượng thực thể: dùng COUNT(DISTINCT <cột_định_danh_thực_thể>) thay vì COUNT(*).
+     - Tránh nhân bản số liệu: không SUM trực tiếp chỉ số cấp cha trên bảng cấp con có nhiều dòng chi tiết; phải gộp về đúng cấp độ của chỉ số đó trong CTE trước khi SUM hoặc JOIN.
+   - Khử trùng bản ghi trùng toàn phần theo Rulebook:
+     - Với bảng chi tiết gắn với cột định danh giao dịch: dùng CTE SELECT DISTINCT * trước khi tổng hợp hoặc JOIN để loại bản ghi trùng khớp hoàn toàn do lỗi xuất dữ liệu.
+     - Với bảng ghi nhận độc lập không có cột định danh giao dịch: KHÔNG dùng SELECT DISTINCT * để tránh xóa nhầm bản ghi hợp lệ.
+   - An toàn ngày giờ và phép tính:
+     - Lọc ngày theo chuẩn ISO 'YYYY-MM-DD'. Nếu cột có cả giờ phút giây, dùng khoảng nửa mở (>= 'YYYY-MM-DD' AND < '<ngày_kế_tiếp>') hoặc DATE(...) để không mất dữ liệu cuối ngày.
+     - Luôn bọc mẫu số bằng NULLIF(<mẫu_số>, 0) để tránh lỗi chia cho 0.
+5. Chốt TYPE & SQL: Sinh 1 truy vấn SQLite có đầu ra khớp đúng hình dạng của TYPE: giá trị đơn phải trả về đúng 1 dòng 1 cột; kiểu list chỉ SELECT duy nhất 1 cột đối tượng, đặt tiêu chí xếp hạng vào ORDER BY và không đưa cột phụ vào SELECT.
 
 Quy tắc đầu ra SAU thẻ </think>:
 - Dòng đầu tiên BẮT BUỘC là: TYPE: <type> với <type> là DUY NHẤT 1 trong 8 giá trị: number, percent, string, date, boolean, list, table, unanswerable.
@@ -503,6 +524,10 @@ __all__ = [
     "SQL_GENERATION_SYSTEM_PROMPT",
     "SQL_SELF_CORRECTION_USER_TEMPLATE",
     "STANDARD_THOUSAND_SEPARATOR_REGEX",
+    "STATUS_ENUM_MAX_DISTINCT",
+    "STATUS_NAME_OR_SUMMARY_REGEX",
+    "STATUS_VALUE_MIN_HITS",
+    "STATUS_VALUE_REGEX",
     "SUBTOTAL_LABEL_REGEX",
     "VALID_SCHEMA_LINKING_CASES",
     "VALUE_INDEX_SKIP_FORMATS",
