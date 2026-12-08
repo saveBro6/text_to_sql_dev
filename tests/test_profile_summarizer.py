@@ -192,13 +192,13 @@ def test_vllm_engine_sql_gen_mode_configures_reasoning_and_budget(
 
     out = engine.generate(
         "SQL prompt",
-        thinking_token_budget=1536,
+        thinking_token_budget=4096,
         structured_outputs="dummy_schema",
     )
     assert '"sql": "SELECT 1"' in out
 
-    assert captured_sampling[0]["max_tokens"] == DEFAULT_SQL_MAX_TOKENS == 2048
-    assert captured_sampling[0]["thinking_token_budget"] == 1536
+    assert captured_sampling[0]["max_tokens"] == DEFAULT_SQL_MAX_TOKENS == 4608
+    assert captured_sampling[0]["thinking_token_budget"] == 4096
     assert captured_sampling[0]["structured_outputs"] == "dummy_schema"
     assert "</output>" not in captured_sampling[0]["stop"]
     fake_llm_instance.generate.assert_called_once()

@@ -195,8 +195,8 @@ def test_sql_generator_batched_waves_sampling_params_and_abstain_guardrail(
     c0 = fake_llm.calls[0]
     assert c0["mode"] == "sql_gen"
     assert c0["enable_thinking"] is True
-    assert c0["thinking_token_budget"] == 1536
-    assert c0["max_tokens"] == 2048
+    assert c0["thinking_token_budget"] == 4096
+    assert c0["max_tokens"] == 4608
     assert c0["temperature"] == DEFAULT_SQL_TEMPERATURE
     assert c0["seed"] == DEFAULT_SQL_SEED
     assert c0["stop"] == list(DEFAULT_SQL_STOP_TOKENS)
