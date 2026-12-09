@@ -680,12 +680,19 @@ def test_linker_column_and_value_canonical_mismatch_retries_and_deterministic_kw
         assert stub_llm.calls[0]["batch_size"] == 2
         assert stub_llm.calls[1]["batch_size"] == 2
 
-        # Verify deterministic decoding kwargs on every wave
+        # Verify deterministic decoding kwargs and per-variant EBNF grammars on every wave
         for call in stub_llm.calls:
             assert call["temperature"] == 0.0
             assert call["seed"] == DEFAULT_LINKING_SEED
             assert call["enable_thinking"] is False
             assert call["max_tokens"] == DEFAULT_LINKING_MAX_TOKENS
+            structured = call["kwargs"].get("structured_outputs")
+            assert isinstance(structured, list)
+            assert len(structured) == call["batch_size"]
+            for spec in structured:
+                assert isinstance(spec, dict) and "grammar" in spec
+                assert 'root ::= "```sql\\n"' in spec["grammar"]
+                assert "quoted_ident ::=" in spec["grammar"]
 
         # Verify retry prompts contain canonical DB value hints
         retry_q1_user = stub_llm.calls[1]["prompts"][0][1]["content"]
@@ -1187,4 +1194,49 @@ def test_preserve_linking_keys_keeps_value_based_status_columns() -> None:
     assert "SoBanHang.Kết quả" in preserved
     assert "SoBanHang.Ghi chú TT" in preserved
     assert "SoBanHang.Tên hàng" not in preserved
+
+
+def test_linker_optional_json_column_channel_unions_recall() -> None:
+    """Verify enable_json_column_channel=True runs strict JSON enum pass and unions valid columns."""
+    metadata, raw_profile = _build_sample_schema()
+    val_idx, vec_idx = _build_indexers(metadata)
+    try:
+        stub_llm = _StubSQLEngine(
+            wave_responses=[
+                ['```sql\nSELECT T1."order_id" FROM "orders" AS T1;\n```'],
+                ['{"columns": ["products.category", "FakeTable.nonexistent"]}'],
+            ]
+        )
+        builder = SchemaContextBuilder(small_db_max_cols=25, enable_small_db_fast_path=True)
+        linker = TaskAlignedSchemaLinker(
+            llm_engine=stub_llm,
+            context_builder=builder,
+            max_retries=0,
+            enable_json_column_channel=True,
+        )
+        result = linker.link_schema(
+            "Liệt kê danh mục sản phẩm",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            cases="ce",
+        )
+
+        # 1 draft SQL call + 1 JSON column selection call
+        assert len(stub_llm.calls) == 2
+        json_call = stub_llm.calls[1]
+        json_specs = json_call["kwargs"]["structured_outputs"]
+        assert len(json_specs) == 1
+        assert "json" in json_specs[0]
+        assert "products.category" in json_specs[0]["json"]["properties"]["columns"]["items"]["enum"]
+
+        # Valid JSON-selected column unioned into canonical schema; hallucinated column dropped
+        assert "orders.order_id" in result.canonical_schema
+        assert "products.category" in result.canonical_schema
+        assert "FakeTable.nonexistent" not in result.canonical_schema
+        assert result.llm_calls == 2
+    finally:
+        val_idx.close()
+
 

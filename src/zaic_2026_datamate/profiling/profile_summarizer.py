@@ -26,6 +26,7 @@ from zaic_2026_datamate.constants import (
     DEFAULT_PROD_MODEL,
     DEFAULT_QUANTIZATION,
     DEFAULT_REASONING_END_STR,
+    DEFAULT_REASONING_PARSER,
     DEFAULT_REASONING_START_STR,
     DEFAULT_SQL_LLM_MAX_LENGTH,
     DEFAULT_SQL_MAX_TOKENS,
@@ -218,6 +219,18 @@ class LLMEngineProtocol(Protocol):
         ...
 
 
+def _coerce_structured_outputs(spec: Any) -> Any:
+    """Convert dict structured-output specs to vLLM StructuredOutputsParams when available."""
+    if spec is None or not isinstance(spec, dict):
+        return spec
+    try:
+        from vllm.sampling_params import StructuredOutputsParams
+
+        return StructuredOutputsParams(**spec)
+    except (ImportError, TypeError):
+        return spec
+
+
 class VLLMEngine:
     """Dual-mode wrapper around vLLM offline engine supporting summarize and sql_gen modes."""
 
@@ -232,6 +245,7 @@ class VLLMEngine:
         dtype: str = "auto",
         quantization: str | None = DEFAULT_QUANTIZATION,
         reasoning_config: Any | None = None,
+        reasoning_parser: str | None = None,
         language_model_only: bool = True,
         **kwargs: Any,
     ) -> None:
@@ -252,6 +266,9 @@ class VLLMEngine:
             dtype: Model precision dtype.
             quantization: Optional quantization scheme (e.g. 'fp8', 'awq').
             reasoning_config: Optional explicit vLLM ReasoningConfig override.
+            reasoning_parser: Optional vLLM reasoning parser name (e.g. 'qwen3'). Defaults to
+                DEFAULT_REASONING_PARSER when mode='sql_gen' so structured outputs are gated
+                until after the closing </think> token.
             language_model_only: Skip multimodal vision encoder weights in vLLM to save VRAM
                 (defaults to True for text-only SQL/profiling inference).
             **kwargs: Additional keyword arguments forwarded to vllm.LLM.
@@ -295,19 +312,33 @@ class VLLMEngine:
         self.quantization = quantization
         self.language_model_only = language_model_only
 
+        resolved_reasoning_parser = reasoning_parser
+        if validated_mode == "sql_gen" and resolved_reasoning_parser is None:
+            resolved_reasoning_parser = DEFAULT_REASONING_PARSER
+
         resolved_reasoning_config = reasoning_config
         if validated_mode == "sql_gen" and resolved_reasoning_config is None:
             try:
                 from vllm.config import ReasoningConfig
 
-                resolved_reasoning_config = ReasoningConfig(
-                    reasoning_start_str=DEFAULT_REASONING_START_STR,
-                    reasoning_end_str=DEFAULT_REASONING_END_STR,
-                )
+                rc_kwargs: dict[str, Any] = {
+                    "reasoning_start_str": DEFAULT_REASONING_START_STR,
+                    "reasoning_end_str": DEFAULT_REASONING_END_STR,
+                }
+                if resolved_reasoning_parser:
+                    rc_kwargs["reasoning_parser"] = resolved_reasoning_parser
+                try:
+                    resolved_reasoning_config = ReasoningConfig(**rc_kwargs)
+                except TypeError:
+                    resolved_reasoning_config = ReasoningConfig(
+                        reasoning_start_str=DEFAULT_REASONING_START_STR,
+                        reasoning_end_str=DEFAULT_REASONING_END_STR,
+                    )
             except (ImportError, AttributeError):
                 resolved_reasoning_config = None
 
         self.reasoning_config = resolved_reasoning_config
+        self.reasoning_parser = resolved_reasoning_parser
 
         llm_kwargs: dict[str, Any] = {
             "model": resolved_model,
@@ -322,6 +353,8 @@ class VLLMEngine:
         }
         if resolved_reasoning_config is not None:
             llm_kwargs["reasoning_config"] = resolved_reasoning_config
+        if resolved_reasoning_parser:
+            llm_kwargs["reasoning_parser"] = resolved_reasoning_parser
 
         self.llm = LLM(**llm_kwargs)
 
@@ -395,7 +428,33 @@ class VLLMEngine:
                 )
             sampling_kwargs["thinking_token_budget"] = thinking_token_budget
 
-        sampling_params = SamplingParams(**sampling_kwargs)
+        batch_size = 1 if is_single else len(prompts)
+        structured_outputs_arg = sampling_kwargs.pop("structured_outputs", None)
+        if isinstance(structured_outputs_arg, (list, tuple)):
+            if len(structured_outputs_arg) != batch_size:
+                raise ValueError(
+                    f"structured_outputs length ({len(structured_outputs_arg)}) must match "
+                    f"prompt batch size ({batch_size})."
+                )
+            sampling_params: Any = [
+                SamplingParams(
+                    **{
+                        **sampling_kwargs,
+                        **(
+                            {"structured_outputs": _coerce_structured_outputs(so_item)}
+                            if so_item is not None
+                            else {}
+                        ),
+                    }
+                )
+                for so_item in structured_outputs_arg
+            ]
+        else:
+            if structured_outputs_arg is not None:
+                sampling_kwargs["structured_outputs"] = _coerce_structured_outputs(
+                    structured_outputs_arg
+                )
+            sampling_params = SamplingParams(**sampling_kwargs)
 
         if effective_mode == "summarize":
             resolved_thinking = False if enable_thinking is None else enable_thinking
@@ -451,6 +510,7 @@ def create_engine(
     quantize: str | None = None,
     quantization: str | None = None,
     reasoning_config: Any | None = None,
+    reasoning_parser: str | None = None,
     **kwargs: Any,
 ) -> VLLMEngine:
     """Create a mode-configured VLLMEngine for local or production environments.
@@ -491,6 +551,7 @@ def create_engine(
         max_model_len=max_model_len,
         quantization=resolved_quantization,
         reasoning_config=reasoning_config,
+        reasoning_parser=reasoning_parser,
         **kwargs,
     )
 

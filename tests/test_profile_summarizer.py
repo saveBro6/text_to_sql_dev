@@ -21,6 +21,7 @@ from zaic_2026_datamate.constants import (
     DEFAULT_PROD_GPU_UTIL,
     DEFAULT_PROD_MODEL,
     DEFAULT_REASONING_END_STR,
+    DEFAULT_REASONING_PARSER,
     DEFAULT_REASONING_START_STR,
     DEFAULT_SQL_LLM_MAX_LENGTH,
     DEFAULT_SQL_MAX_TOKENS,
@@ -179,10 +180,12 @@ def test_vllm_engine_sql_gen_mode_configures_reasoning_and_budget(
     assert engine.reasoning_config is not None
     assert engine.reasoning_config.reasoning_start_str == DEFAULT_REASONING_START_STR
     assert engine.reasoning_config.reasoning_end_str == DEFAULT_REASONING_END_STR
+    assert engine.reasoning_parser == DEFAULT_REASONING_PARSER == "qwen3"
 
     init_kwargs = fake_llm_cls.call_args.kwargs
     assert init_kwargs["max_model_len"] == 16384
     assert init_kwargs["reasoning_config"] is engine.reasoning_config
+    assert init_kwargs["reasoning_parser"] == "qwen3"
     assert engine.language_model_only is True
     assert init_kwargs["language_model_only"] is True
 
@@ -203,6 +206,58 @@ def test_vllm_engine_sql_gen_mode_configures_reasoning_and_budget(
     assert "</output>" not in captured_sampling[0]["stop"]
     fake_llm_instance.generate.assert_called_once()
     fake_llm_instance.chat.assert_not_called()
+
+
+def test_vllm_engine_per_request_structured_outputs_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify VLLMEngine builds per-request SamplingParams when structured_outputs is a list."""
+    import vllm
+    from vllm.sampling_params import StructuredOutputsParams
+
+    fake_llm_instance = MagicMock()
+    fake_llm_instance.chat.return_value = _make_fake_vllm_outputs(
+        ["```sql\nSELECT 1\n```", "```sql\nSELECT 2\n```"]
+    )
+    monkeypatch.setattr(vllm, "LLM", MagicMock(return_value=fake_llm_instance))
+    captured_sampling: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        vllm,
+        "SamplingParams",
+        lambda **kw: (captured_sampling.append(kw) or kw),
+    )
+
+    engine = VLLMEngine(mode="sql_gen")
+    batch_messages = [
+        [{"role": "user", "content": "q1"}],
+        [{"role": "user", "content": "q2"}],
+    ]
+    outputs = engine.generate(
+        batch_messages,
+        mode="sql_gen",
+        enable_thinking=False,
+        structured_outputs=[
+            {"grammar": 'root ::= "a"'},
+            {"json": {"type": "object"}},
+        ],
+    )
+    assert len(outputs) == 2
+    assert len(captured_sampling) == 2
+    assert isinstance(captured_sampling[0]["structured_outputs"], StructuredOutputsParams)
+    assert captured_sampling[0]["structured_outputs"].grammar == 'root ::= "a"'
+    assert isinstance(captured_sampling[1]["structured_outputs"], StructuredOutputsParams)
+    assert captured_sampling[1]["structured_outputs"].json == {"type": "object"}
+
+    chat_call = fake_llm_instance.chat.call_args
+    assert isinstance(chat_call.kwargs["sampling_params"], list)
+    assert len(chat_call.kwargs["sampling_params"]) == 2
+
+    with pytest.raises(ValueError, match="must match prompt batch size"):
+        engine.generate(
+            batch_messages,
+            mode="sql_gen",
+            structured_outputs=[{"grammar": 'root ::= "only_one"'}],
+        )
 
 
 def test_shared_sql_gen_engine_serves_summarize_mode_without_conflict(

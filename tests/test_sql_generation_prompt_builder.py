@@ -218,7 +218,9 @@ def test_append_repair_turn_accumulates_history_cleanly_without_think_or_empty_a
     assert turn1[1] == base[1]
     assert turn1[2]["role"] == "assistant"
     assert "<think>" not in turn1[2]["content"]
-    assert turn1[2]["content"] == 'TYPE: number\nSELECT SUM("wrong_col") FROM "Orders"'
+    assert turn1[2]["content"] == (
+        'TYPE: number\n```sql\nSELECT SUM("wrong_col") FROM "Orders"\n```'
+    )
     assert "no such column: wrong_col" in turn1[3]["content"]
 
     # Turn 2 simulates a parse error where raw_payload only had unclosed <think>

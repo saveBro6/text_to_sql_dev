@@ -205,6 +205,12 @@ def test_sql_generator_batched_waves_sampling_params_and_abstain_guardrail(
     assert c0["kwargs"]["min_p"] == DEFAULT_SQL_MIN_P
     assert c0["kwargs"]["presence_penalty"] == DEFAULT_SQL_PRESENCE_PENALTY
     assert c0["kwargs"]["repetition_penalty"] == DEFAULT_SQL_REPETITION_PENALTY
+    assert "structured_outputs" in c0["kwargs"]
+    assert len(c0["kwargs"]["structured_outputs"]) == 4
+    assert r'"\"revenue\""' in c0["kwargs"]["structured_outputs"][0]["grammar"]
+    assert r'"\"item\""' in c0["kwargs"]["structured_outputs"][0]["grammar"]
+    assert len(fake_llm.calls[1]["kwargs"]["structured_outputs"]) == 2
+    assert len(fake_llm.calls[2]["kwargs"]["structured_outputs"]) == 1
     assert fake_llm.calls[1]["seed"] == DEFAULT_SQL_SEED + 1
     assert fake_llm.calls[2]["seed"] == DEFAULT_SQL_SEED + 2
 

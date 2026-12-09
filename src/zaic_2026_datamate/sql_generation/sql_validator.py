@@ -155,17 +155,23 @@ def parse_typed_sql_output(raw_output: str) -> ParsedSQLOutput:
             parse_issues=["Phần đầu ra sau thẻ </think> bị rỗng."],
         )
 
-    # Strip outer markdown fence if the model accidentally wrapped TYPE + SQL together
+    # Strip outer markdown fence only if the model accidentally wrapped TYPE + SQL together
     payload_lines = payload.splitlines()
-    while payload_lines and (
-        not payload_lines[0].strip() or _LEADING_FENCE_LINE_RE.match(payload_lines[0])
-    ):
+    stripped_outer_fence = False
+    while payload_lines and not payload_lines[0].strip():
         payload_lines.pop(0)
-    while payload_lines and (
-        not payload_lines[-1].strip()
-        or _TRAILING_FENCE_LINE_RE.match(payload_lines[-1])
-    ):
+    while payload_lines and _LEADING_FENCE_LINE_RE.match(payload_lines[0]):
+        payload_lines.pop(0)
+        stripped_outer_fence = True
+    while payload_lines and not payload_lines[-1].strip():
         payload_lines.pop()
+    if stripped_outer_fence:
+        while payload_lines and not payload_lines[0].strip():
+            payload_lines.pop(0)
+        while payload_lines and _TRAILING_FENCE_LINE_RE.match(payload_lines[-1]):
+            payload_lines.pop()
+        while payload_lines and not payload_lines[-1].strip():
+            payload_lines.pop()
 
     if not payload_lines:
         return ParsedSQLOutput(

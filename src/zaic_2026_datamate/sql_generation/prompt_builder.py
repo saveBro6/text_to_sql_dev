@@ -428,7 +428,7 @@ def append_repair_turn(
     clean_type = (failed_type or "").strip()
 
     if clean_type and clean_sql:
-        assistant_content = f"TYPE: {clean_type}\n{clean_sql}"
+        assistant_content = f"TYPE: {clean_type}\n```sql\n{clean_sql}\n```"
     elif clean_type == "unanswerable":
         snippet = _sanitize_assistant_snippet(raw_payload_snippet)
         if snippet.upper().startswith("TYPE:"):
