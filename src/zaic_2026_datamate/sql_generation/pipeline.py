@@ -127,6 +127,10 @@ class SQLGenerationPipeline:
         model: str | None = None,
         gpu_memory_utilization: float | None = None,
         quantize: str | None = None,
+        use_structured_grammar: bool = True,
+        constrain_schema_identifiers: bool = True,
+        allow_quoted_alias: bool = False,
+        enable_json_column_channel: bool = False,
     ) -> None:
         self.data_dir = Path(data_dir).resolve()
         self.rulebook_path = Path(rulebook_path).resolve() if rulebook_path else None
@@ -157,6 +161,10 @@ class SQLGenerationPipeline:
         self.model = model
         self.gpu_memory_utilization = gpu_memory_utilization
         self.quantize = quantize
+        self.use_structured_grammar = bool(use_structured_grammar)
+        self.constrain_schema_identifiers = bool(constrain_schema_identifiers)
+        self.allow_quoted_alias = bool(allow_quoted_alias)
+        self.enable_json_column_channel = bool(enable_json_column_channel)
         self.formatter = ResultFormatter()
 
     @classmethod
@@ -178,6 +186,10 @@ class SQLGenerationPipeline:
         model: str | None = None,
         gpu_memory_utilization: float | None = None,
         quantize: str | None = None,
+        use_structured_grammar: bool = True,
+        constrain_schema_identifiers: bool = True,
+        allow_quoted_alias: bool = False,
+        enable_json_column_channel: bool = False,
     ) -> SQLGenerationPipeline:
         """Create a pipeline configured from a dataset split name or directory path."""
         paths = resolve_split_paths(
@@ -233,6 +245,10 @@ class SQLGenerationPipeline:
             model=model,
             gpu_memory_utilization=gpu_memory_utilization,
             quantize=quantize,
+            use_structured_grammar=use_structured_grammar,
+            constrain_schema_identifiers=constrain_schema_identifiers,
+            allow_quoted_alias=allow_quoted_alias,
+            enable_json_column_channel=enable_json_column_channel,
         )
 
     def load_questions(
@@ -435,6 +451,9 @@ class SQLGenerationPipeline:
             llm_engine=llm_engine,
             context_builder=SchemaContextBuilder(),
             max_retries=self.linking_max_retries,
+            use_structured_grammar=self.use_structured_grammar,
+            allow_quoted_alias=self.allow_quoted_alias,
+            enable_json_column_channel=self.enable_json_column_channel,
         )
         sql_generator = SQLGenerator(
             llm_engine=llm_engine,
@@ -442,6 +461,9 @@ class SQLGenerationPipeline:
             timeout_seconds=self.timeout_seconds,
             max_rows=self.max_rows,
             abstain_on_zero_scalar=self.abstain_on_zero_scalar,
+            use_structured_grammar=self.use_structured_grammar,
+            constrain_schema_identifiers=self.constrain_schema_identifiers,
+            allow_quoted_alias=self.allow_quoted_alias,
         )
 
         all_submissions: list[QuestionSubmission] = []

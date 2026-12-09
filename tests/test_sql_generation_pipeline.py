@@ -671,4 +671,34 @@ def test_subset_split_inherits_parent_data_rulebook_calendar_and_cache_and_cli_q
         "10",
     ])
     assert args.questions == custom_q
+    assert args.use_structured_grammar is True
+    assert args.constrain_schema_identifiers is True
+    assert args.allow_quoted_alias is False
+    assert args.enable_json_column_channel is False
+
+    ab_args = build_parser().parse_args([
+        "--split",
+        str(parent_split),
+        "--no-structured-grammar",
+        "--no-constrain-identifiers",
+        "--allow-quoted-alias",
+        "--enable-json-column-channel",
+    ])
+    assert ab_args.use_structured_grammar is False
+    assert ab_args.constrain_schema_identifiers is False
+    assert ab_args.allow_quoted_alias is True
+    assert ab_args.enable_json_column_channel is True
+
+    pipeline_ab = SQLGenerationPipeline.from_split(
+        parent_split,
+        questions_path=custom_q,
+        use_structured_grammar=ab_args.use_structured_grammar,
+        constrain_schema_identifiers=ab_args.constrain_schema_identifiers,
+        allow_quoted_alias=ab_args.allow_quoted_alias,
+        enable_json_column_channel=ab_args.enable_json_column_channel,
+    )
+    assert pipeline_ab.use_structured_grammar is False
+    assert pipeline_ab.constrain_schema_identifiers is False
+    assert pipeline_ab.allow_quoted_alias is True
+    assert pipeline_ab.enable_json_column_channel is True
     assert args.limit == 10
