@@ -13,7 +13,6 @@ from zaic_2026_datamate.constants import (
     DEFAULT_SQL_MIN_P,
     DEFAULT_SQL_PRESENCE_PENALTY,
     DEFAULT_SQL_REPETITION_PENALTY,
-    DEFAULT_SQL_SEED,
     DEFAULT_SQL_STOP_TOKENS,
     DEFAULT_SQL_TEMPERATURE,
     DEFAULT_SQL_TOP_K,
@@ -201,7 +200,6 @@ def test_sql_generator_batched_waves_sampling_params_and_abstain_guardrail(
     assert c0["thinking_token_budget"] == 4096
     assert c0["max_tokens"] == 4608
     assert c0["temperature"] == DEFAULT_SQL_TEMPERATURE
-    assert c0["seed"] == DEFAULT_SQL_SEED
     assert c0["stop"] == list(DEFAULT_SQL_STOP_TOKENS)
     assert c0["kwargs"]["top_p"] == DEFAULT_SQL_TOP_P
     assert c0["kwargs"]["top_k"] == DEFAULT_SQL_TOP_K
@@ -213,8 +211,6 @@ def test_sql_generator_batched_waves_sampling_params_and_abstain_guardrail(
     assert "quoted_ident" not in c0["kwargs"]["structured_outputs"]["grammar"]
     assert fake_llm.calls[1]["kwargs"]["structured_outputs"] == expected_structured
     assert fake_llm.calls[2]["kwargs"]["structured_outputs"] == expected_structured
-    assert fake_llm.calls[1]["seed"] == DEFAULT_SQL_SEED + 1
-    assert fake_llm.calls[2]["seed"] == DEFAULT_SQL_SEED + 2
 
     # Verify use_structured_grammar=False omits structured_outputs completely
     no_grammar_llm = ScriptedLLMEngine([

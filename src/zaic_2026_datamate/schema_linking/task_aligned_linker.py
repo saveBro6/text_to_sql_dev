@@ -22,8 +22,8 @@ from zaic_2026_datamate.constants import (
     DEFAULT_LINKING_LITERAL_MISMATCH_THRESHOLD,
     DEFAULT_LINKING_MAX_RETRIES,
     DEFAULT_LINKING_MAX_TOKENS,
-    DEFAULT_LINKING_SEED,
     DEFAULT_LINKING_VALUE_MISMATCH_THRESHOLD,
+    DEFAULT_SEED,
     SCHEMA_LINKING_RETRY_COLUMN_MISMATCH_TEMPLATE,
     SCHEMA_LINKING_RETRY_GUIDANCE_TEMPLATE,
     SCHEMA_LINKING_RETRY_VALUE_MISMATCH_TEMPLATE,
@@ -171,7 +171,7 @@ class TaskAlignedSchemaLinker:
         context_builder: SchemaContextBuilder | None = None,
         max_retries: int = DEFAULT_LINKING_MAX_RETRIES,
         max_tokens: int = DEFAULT_LINKING_MAX_TOKENS,
-        seed: int = DEFAULT_LINKING_SEED,
+        seed: int = DEFAULT_SEED,
         literal_mismatch_threshold: float = DEFAULT_LINKING_LITERAL_MISMATCH_THRESHOLD,
         value_mismatch_threshold: float = DEFAULT_LINKING_VALUE_MISMATCH_THRESHOLD,
     ) -> None:

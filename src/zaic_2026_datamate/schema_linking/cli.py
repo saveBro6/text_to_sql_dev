@@ -15,10 +15,10 @@ from typing import Any
 from zaic_2026_datamate.constants import (
     DEFAULT_EMBED_MODEL_PATH,
     DEFAULT_LINKING_MAX_RETRIES,
-    DEFAULT_LINKING_SEED,
     DEFAULT_LOCAL_MODEL,
     DEFAULT_PROD_MODEL,
     DEFAULT_PROFILE_CACHE_DIR,
+    DEFAULT_SEED,
 )
 from zaic_2026_datamate.ingestion import resolve_split_paths
 from zaic_2026_datamate.profiling.profile_manager import (
@@ -165,8 +165,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--seed",
         type=int,
-        default=DEFAULT_LINKING_SEED,
-        help=f"Deterministic seed for LLM decoding and question sampling (default: {DEFAULT_LINKING_SEED}).",
+        default=DEFAULT_SEED,
+        help=f"Deterministic seed for LLM decoding and question sampling (default: {DEFAULT_SEED}).",
     )
     return parser
 

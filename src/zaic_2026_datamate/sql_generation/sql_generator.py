@@ -6,13 +6,13 @@ from pathlib import Path
 from typing import Any
 
 from zaic_2026_datamate.constants import (
+    DEFAULT_SEED,
     DEFAULT_SQL_MAX_RETRIES,
     DEFAULT_SQL_MAX_ROWS,
     DEFAULT_SQL_MIN_P,
     DEFAULT_SQL_OUTPUT_TOKEN_BUDGET,
     DEFAULT_SQL_PRESENCE_PENALTY,
     DEFAULT_SQL_REPETITION_PENALTY,
-    DEFAULT_SQL_SEED,
     DEFAULT_SQL_STOP_TOKENS,
     DEFAULT_SQL_TEMPERATURE,
     DEFAULT_SQL_THINKING_TOKEN_BUDGET,
@@ -105,7 +105,7 @@ class SQLGenerator:
             min_p=DEFAULT_SQL_MIN_P,
             presence_penalty=DEFAULT_SQL_PRESENCE_PENALTY,
             repetition_penalty=DEFAULT_SQL_REPETITION_PENALTY,
-            seed=DEFAULT_SQL_SEED + wave,
+            seed=DEFAULT_SEED + wave,
             stop=list(DEFAULT_SQL_STOP_TOKENS),
             **extra_kwargs,
         )

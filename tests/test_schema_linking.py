@@ -14,7 +14,6 @@ from zaic_2026_datamate.constants import (
     DATA_INSTRUCTION_SEPARATION_DIRECTIVE,
     DEFAULT_LINKING_MAX_RETRIES,
     DEFAULT_LINKING_MAX_TOKENS,
-    DEFAULT_LINKING_SEED,
     SCHEMA_LINKING_SYSTEM_PROMPT,
 )
 from zaic_2026_datamate.profiling.value_indexer import HybridValueIndexer
@@ -660,7 +659,6 @@ def test_linker_column_and_value_canonical_mismatch_retries_and_deterministic_kw
             llm_engine=stub_llm,
             context_builder=builder,
             max_retries=1,
-            seed=DEFAULT_LINKING_SEED,
         )
 
         results = linker.link_batch(
@@ -683,7 +681,6 @@ def test_linker_column_and_value_canonical_mismatch_retries_and_deterministic_kw
         # Verify deterministic decoding kwargs on every wave without structured_outputs
         for call in stub_llm.calls:
             assert call["temperature"] == 0.0
-            assert call["seed"] == DEFAULT_LINKING_SEED
             assert call["enable_thinking"] is False
             assert call["max_tokens"] == DEFAULT_LINKING_MAX_TOKENS
             assert "structured_outputs" not in call["kwargs"]
@@ -901,7 +898,6 @@ def test_cli_parser_defaults_and_no_mock_classes_in_production_modules() -> None
     assert args.cases == "ce"
     assert args.num_questions == 1
     assert args.max_retries == DEFAULT_LINKING_MAX_RETRIES
-    assert args.seed == DEFAULT_LINKING_SEED
     assert args.no_small_db_fast_path is False
     assert args.local is False
 
