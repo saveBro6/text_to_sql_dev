@@ -20,6 +20,9 @@ from zaic_2026_datamate.constants import (
     DEFAULT_SQL_TOP_P,
 )
 from zaic_2026_datamate.schema_linking.task_aligned_linker import SchemaLinkingResult
+from zaic_2026_datamate.sql_generation.grammar_builder import (
+    TYPED_SQL_STRUCTURE_GRAMMAR,
+)
 from zaic_2026_datamate.sql_generation.models import (
     ExecutionResult,
     QuestionItem,
@@ -205,14 +208,30 @@ def test_sql_generator_batched_waves_sampling_params_and_abstain_guardrail(
     assert c0["kwargs"]["min_p"] == DEFAULT_SQL_MIN_P
     assert c0["kwargs"]["presence_penalty"] == DEFAULT_SQL_PRESENCE_PENALTY
     assert c0["kwargs"]["repetition_penalty"] == DEFAULT_SQL_REPETITION_PENALTY
-    assert "structured_outputs" in c0["kwargs"]
-    assert len(c0["kwargs"]["structured_outputs"]) == 4
-    assert r'"\"revenue\""' in c0["kwargs"]["structured_outputs"][0]["grammar"]
-    assert r'"\"item\""' in c0["kwargs"]["structured_outputs"][0]["grammar"]
-    assert len(fake_llm.calls[1]["kwargs"]["structured_outputs"]) == 2
-    assert len(fake_llm.calls[2]["kwargs"]["structured_outputs"]) == 1
+    expected_structured = {"grammar": TYPED_SQL_STRUCTURE_GRAMMAR}
+    assert c0["kwargs"]["structured_outputs"] == expected_structured
+    assert "quoted_ident" not in c0["kwargs"]["structured_outputs"]["grammar"]
+    assert fake_llm.calls[1]["kwargs"]["structured_outputs"] == expected_structured
+    assert fake_llm.calls[2]["kwargs"]["structured_outputs"] == expected_structured
     assert fake_llm.calls[1]["seed"] == DEFAULT_SQL_SEED + 1
     assert fake_llm.calls[2]["seed"] == DEFAULT_SQL_SEED + 2
+
+    # Verify use_structured_grammar=False omits structured_outputs completely
+    no_grammar_llm = ScriptedLLMEngine([
+        ['Suy luận</think>\nTYPE: boolean\n```sql\nSELECT 1\n```']
+    ])
+    no_grammar_gen = SQLGenerator(
+        llm_engine=no_grammar_llm,
+        max_retries=0,
+        use_structured_grammar=False,
+    )
+    no_grammar_gen.generate_batch(
+        questions=[questions[1]],
+        linking_results=[link_results[1]],
+        processed_metadata=meta,
+        db_path=db_path,
+    )
+    assert "structured_outputs" not in no_grammar_llm.calls[0]["kwargs"]
 
     # q1 recovered on Wave 1
     assert gen_results[0].abstain_triggered is False
@@ -672,33 +691,18 @@ def test_subset_split_inherits_parent_data_rulebook_calendar_and_cache_and_cli_q
     ])
     assert args.questions == custom_q
     assert args.use_structured_grammar is True
-    assert args.constrain_schema_identifiers is True
-    assert args.allow_quoted_alias is False
-    assert args.enable_json_column_channel is False
 
     ab_args = build_parser().parse_args([
         "--split",
         str(parent_split),
         "--no-structured-grammar",
-        "--no-constrain-identifiers",
-        "--allow-quoted-alias",
-        "--enable-json-column-channel",
     ])
     assert ab_args.use_structured_grammar is False
-    assert ab_args.constrain_schema_identifiers is False
-    assert ab_args.allow_quoted_alias is True
-    assert ab_args.enable_json_column_channel is True
 
     pipeline_ab = SQLGenerationPipeline.from_split(
         parent_split,
         questions_path=custom_q,
         use_structured_grammar=ab_args.use_structured_grammar,
-        constrain_schema_identifiers=ab_args.constrain_schema_identifiers,
-        allow_quoted_alias=ab_args.allow_quoted_alias,
-        enable_json_column_channel=ab_args.enable_json_column_channel,
     )
     assert pipeline_ab.use_structured_grammar is False
-    assert pipeline_ab.constrain_schema_identifiers is False
-    assert pipeline_ab.allow_quoted_alias is True
-    assert pipeline_ab.enable_json_column_channel is True
     assert args.limit == 10

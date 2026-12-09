@@ -2,10 +2,8 @@
 
 from zaic_2026_datamate.sql_generation.grammar_builder import (
     ANSWER_SQL_TYPES,
-    build_column_selection_json_schema,
-    build_draft_sql_grammar,
+    TYPED_SQL_STRUCTURE_GRAMMAR,
     build_typed_sql_grammar,
-    extract_schema_identifiers,
 )
 from zaic_2026_datamate.sql_generation.models import (
     SCALAR_ANSWER_TYPES,
@@ -53,6 +51,7 @@ __all__ = [
     "ANSWER_SQL_TYPES",
     "FORBIDDEN_AST_NODES",
     "SCALAR_ANSWER_TYPES",
+    "TYPED_SQL_STRUCTURE_GRAMMAR",
     "VALID_DATAMATE_TYPES",
     "VALID_MODEL_ANSWER_TYPES",
     "DataMateAnswerType",
@@ -70,13 +69,10 @@ __all__ = [
     "SQLiteExecutor",
     "ValidationResult",
     "append_repair_turn",
-    "build_column_selection_json_schema",
-    "build_draft_sql_grammar",
     "build_sql_generation_messages",
     "build_sql_system_prompt",
     "build_typed_sql_grammar",
     "check_execution_anomalies",
-    "extract_schema_identifiers",
     "extract_tier2_sample_values",
     "format_tier2_remaining_columns",
     "normalize_contract_string",

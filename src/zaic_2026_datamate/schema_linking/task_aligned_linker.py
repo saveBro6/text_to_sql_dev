@@ -9,7 +9,6 @@ detection and 1-hop bridge table closure.
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import re
@@ -25,7 +24,6 @@ from zaic_2026_datamate.constants import (
     DEFAULT_LINKING_MAX_TOKENS,
     DEFAULT_LINKING_SEED,
     DEFAULT_LINKING_VALUE_MISMATCH_THRESHOLD,
-    SCHEMA_LINKING_JSON_COLUMN_SYSTEM_PROMPT,
     SCHEMA_LINKING_RETRY_COLUMN_MISMATCH_TEMPLATE,
     SCHEMA_LINKING_RETRY_GUIDANCE_TEMPLATE,
     SCHEMA_LINKING_RETRY_VALUE_MISMATCH_TEMPLATE,
@@ -33,11 +31,6 @@ from zaic_2026_datamate.constants import (
     STATUS_NAME_OR_SUMMARY_REGEX,
     STATUS_VALUE_MIN_HITS,
     STATUS_VALUE_REGEX,
-)
-from zaic_2026_datamate.grammar_builder import (
-    build_column_selection_json_schema,
-    build_draft_sql_grammar,
-    extract_schema_identifiers,
 )
 from zaic_2026_datamate.profiling.profile_manager import (
     ProfilingResult,
@@ -51,13 +44,9 @@ from zaic_2026_datamate.schema_linking.context_builder import (
     _get_suppressed_source_tables,
     _query_value_indexer,
 )
-from zaic_2026_datamate.schema_linking.ddl_formatter import (
-    extract_column_dict,
-    format_schema_ddl,
-)
+from zaic_2026_datamate.schema_linking.ddl_formatter import extract_column_dict
 from zaic_2026_datamate.schema_linking.post_processor import (
     SchemaPostProcessor,
-    clean_candidate_field,
     normalize_identifier,
 )
 
@@ -185,9 +174,6 @@ class TaskAlignedSchemaLinker:
         seed: int = DEFAULT_LINKING_SEED,
         literal_mismatch_threshold: float = DEFAULT_LINKING_LITERAL_MISMATCH_THRESHOLD,
         value_mismatch_threshold: float = DEFAULT_LINKING_VALUE_MISMATCH_THRESHOLD,
-        use_structured_grammar: bool = True,
-        allow_quoted_alias: bool = False,
-        enable_json_column_channel: bool = False,
     ) -> None:
         """Initialize TaskAlignedSchemaLinker with deterministic decoding parameters."""
         self.llm_engine = llm_engine
@@ -198,9 +184,6 @@ class TaskAlignedSchemaLinker:
         self.seed = int(seed)
         self.literal_mismatch_threshold = float(literal_mismatch_threshold)
         self.value_mismatch_threshold = float(value_mismatch_threshold)
-        self.use_structured_grammar = bool(use_structured_grammar)
-        self.allow_quoted_alias = bool(allow_quoted_alias)
-        self.enable_json_column_channel = bool(enable_json_column_channel)
 
     @staticmethod
     def is_candidate_key_column(col_name: str, table_name: str = "") -> bool:
@@ -754,70 +737,13 @@ class TaskAlignedSchemaLinker:
 
         return new_cols, mismatches, warning_lines, grounded_candidates
 
-    def _build_draft_structured_outputs(
-        self,
-        schema_col_sets: list[set[str]],
-    ) -> list[dict[str, Any]] | None:
-        """Build per-variant EBNF structured-output specs from runtime variant DDL schemas."""
-        if not self.use_structured_grammar:
-            return None
-        specs: list[dict[str, Any]] = []
-        for schema_cols in schema_col_sets:
-            identifiers = extract_schema_identifiers(schema_cols)
-            grammar = build_draft_sql_grammar(
-                identifiers=identifiers,
-                allow_quoted_alias=self.allow_quoted_alias,
-            )
-            specs.append({"grammar": grammar})
-        return specs
-
-    @staticmethod
-    def _parse_json_column_selection(
-        raw_output: str,
-        valid_canonical_cols: set[str],
-    ) -> set[str]:
-        """Parse and validate canonical ``Table.Col`` columns from JSON selection output."""
-        text = (raw_output or "").strip()
-        if not text:
-            return set()
-        payload: Any = None
-        try:
-            payload = json.loads(text)
-        except json.JSONDecodeError:
-            start = text.find("{")
-            end = text.rfind("}")
-            if start != -1 and end > start:
-                try:
-                    payload = json.loads(text[start : end + 1])
-                except json.JSONDecodeError:
-                    return set()
-        if not isinstance(payload, dict):
-            return set()
-        cols_raw = payload.get("columns")
-        if not isinstance(cols_raw, list):
-            return set()
-        selected: set[str] = set()
-        for entry in cols_raw:
-            tbl_name, col_name = clean_candidate_field(str(entry))
-            if tbl_name and col_name:
-                canonical = f"{tbl_name}.{col_name}"
-                if not valid_canonical_cols or canonical in valid_canonical_cols:
-                    selected.add(canonical)
-        return selected
-
     def _generate_batch(
         self,
         messages_batch: list[list[dict[str, str]]],
-        *,
-        structured_outputs: list[dict[str, Any]] | None = None,
     ) -> list[str]:
         """Invoke LLM engine deterministically over a batch of chat message lists."""
         if not messages_batch:
             return []
-
-        extra_kwargs: dict[str, Any] = {}
-        if structured_outputs is not None:
-            extra_kwargs["structured_outputs"] = structured_outputs
 
         try:
             outputs = self.llm_engine.generate(
@@ -827,7 +753,6 @@ class TaskAlignedSchemaLinker:
                 seed=self.seed,
                 enable_thinking=False,
                 stop=_DEFAULT_STOP_TOKENS,
-                **extra_kwargs,
             )
         except TypeError:
             try:
@@ -835,20 +760,10 @@ class TaskAlignedSchemaLinker:
                     messages_batch,
                     max_tokens=self.max_tokens,
                     temperature=0.0,
-                    seed=self.seed,
-                    enable_thinking=False,
                     stop=_DEFAULT_STOP_TOKENS,
                 )
             except TypeError:
-                try:
-                    outputs = self.llm_engine.generate(
-                        messages_batch,
-                        max_tokens=self.max_tokens,
-                        temperature=0.0,
-                        stop=_DEFAULT_STOP_TOKENS,
-                    )
-                except TypeError:
-                    outputs = self.llm_engine.generate(messages_batch)
+                outputs = self.llm_engine.generate(messages_batch)
 
         if isinstance(outputs, str):
             result_list = [outputs]
@@ -1020,13 +935,7 @@ class TaskAlignedSchemaLinker:
         # Wave 0: single batched generation across all variants of all questions
         if states:
             wave0_messages = [st["variant"].messages for st in states]
-            wave0_structured = self._build_draft_structured_outputs(
-                [st["current_schema"] for st in states]
-            )
-            wave0_outputs = self._generate_batch(
-                wave0_messages,
-                structured_outputs=wave0_structured,
-            )
+            wave0_outputs = self._generate_batch(wave0_messages)
             for idx, raw_sql in enumerate(wave0_outputs):
                 cleaned_sql = self.ast_parser.clean_sql(raw_sql)
                 states[idx]["initial_sql"] = cleaned_sql
@@ -1100,13 +1009,7 @@ class TaskAlignedSchemaLinker:
                 break
 
             retry_batch_msgs = [states[i]["retry_messages"] for i in retry_indices]
-            retry_structured = self._build_draft_structured_outputs(
-                [states[i]["current_schema"] for i in retry_indices]
-            )
-            retry_outputs = self._generate_batch(
-                retry_batch_msgs,
-                structured_outputs=retry_structured,
-            )
+            retry_outputs = self._generate_batch(retry_batch_msgs)
             for pos, st_idx in enumerate(retry_indices):
                 states[st_idx]["final_sql"] = self.ast_parser.clean_sql(
                     retry_outputs[pos]
@@ -1117,76 +1020,17 @@ class TaskAlignedSchemaLinker:
 
             active_indices = retry_indices
 
-        # Optional secondary recall channel: strict JSON-schema column selection per question
-        json_selected_per_q: list[set[str]] = [set() for _ in normalized_questions]
-        json_calls_per_q: list[int] = [0 for _ in normalized_questions]
-        if self.enable_json_column_channel and normalized_questions:
-            json_batch_q_indices: list[int] = []
-            json_batch_msgs: list[list[dict[str, str]]] = []
-            json_batch_specs: list[dict[str, Any]] = []
-            json_batch_valid_cols: list[set[str]] = []
-
-            for q_idx, (_, q_text, as_of_date) in enumerate(normalized_questions):
-                q_states = [states[i] for i in per_q_state_indices[q_idx]]
-                candidate_canonical: set[str] = set()
-                for st in q_states:
-                    for col_entry in st["current_schema"]:
-                        tbl_name, col_name = clean_candidate_field(str(col_entry))
-                        if tbl_name and col_name:
-                            candidate_canonical.add(f"{tbl_name}.{col_name}")
-                if not candidate_canonical:
-                    continue
-
-                ddl_str = format_schema_ddl(
-                    schema_cols=candidate_canonical,
-                    profile_type="minimal",
-                    processed_metadata=resolved_metadata,
-                    raw_profile=resolved_raw_profile,
-                )
-                user_parts: list[str] = []
-                if as_of_date:
-                    user_parts.append(f"Ngày tham chiếu (as_of_date): {as_of_date}")
-                user_parts.append(f"Câu hỏi: {q_text}")
-                user_parts.append(f"Lược đồ SQLite DDL:\n{ddl_str}")
-
-                json_batch_q_indices.append(q_idx)
-                json_batch_msgs.append([
-                    {"role": "system", "content": SCHEMA_LINKING_JSON_COLUMN_SYSTEM_PROMPT},
-                    {"role": "user", "content": "\n\n".join(user_parts)},
-                ])
-                json_batch_specs.append(
-                    {"json": build_column_selection_json_schema(candidate_canonical)}
-                )
-                json_batch_valid_cols.append(candidate_canonical)
-
-            if json_batch_msgs:
-                json_outputs = self._generate_batch(
-                    json_batch_msgs,
-                    structured_outputs=json_batch_specs,
-                )
-                for q_idx, raw_json, valid_cols in zip(
-                    json_batch_q_indices,
-                    json_outputs,
-                    json_batch_valid_cols,
-                    strict=True,
-                ):
-                    json_selected_per_q[q_idx] = self._parse_json_column_selection(
-                        raw_json,
-                        valid_cols,
-                    )
-                    json_calls_per_q[q_idx] = 1
-
         # Consolidate per-question results
         results: list[SchemaLinkingResult] = []
         total_q = len(normalized_questions)
 
         for q_idx, (q_id, q_text, as_of_date) in enumerate(normalized_questions):
             q_states = [states[i] for i in per_q_state_indices[q_idx]]
-            linked_fields: set[str] = set(json_selected_per_q[q_idx])
+            linked_fields: set[str] = set()
             traces: list[VariantExecutionTrace] = []
             grounded_candidates: list[dict[str, Any]] = []
             q_total_retries = 0
-            q_llm_calls = json_calls_per_q[q_idx]
+            q_llm_calls = 0
             q_fast_path = False
 
             for st in q_states:

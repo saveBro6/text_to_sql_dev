@@ -103,28 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="use_structured_grammar",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable runtime EBNF structured-output grammars for linking and SQL generation (default: enabled).",
-    )
-    parser.add_argument(
-        "--constrain-identifiers",
-        dest="constrain_schema_identifiers",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Constrain double-quoted SQL identifiers to runtime DDL schema in SQL generation (default: enabled).",
-    )
-    parser.add_argument(
-        "--allow-quoted-alias",
-        dest="allow_quoted_alias",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Allow double-quoted aliases after AS in EBNF grammar (default: disabled).",
-    )
-    parser.add_argument(
-        "--enable-json-column-channel",
-        dest="enable_json_column_channel",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Enable secondary JSON-schema enum column selection channel in schema linking (default: disabled).",
+        help="Enable static structural EBNF grammar (TYPE + sql fence) for SQL generation (default: enabled).",
     )
     return parser
 
@@ -147,9 +126,6 @@ def main(argv: list[str] | None = None) -> int:
         gpu_memory_utilization=args.gpu_memory_utilization,
         quantize=args.quantize,
         use_structured_grammar=args.use_structured_grammar,
-        constrain_schema_identifiers=args.constrain_schema_identifiers,
-        allow_quoted_alias=args.allow_quoted_alias,
-        enable_json_column_channel=args.enable_json_column_channel,
     )
 
     submissions = pipeline.run(

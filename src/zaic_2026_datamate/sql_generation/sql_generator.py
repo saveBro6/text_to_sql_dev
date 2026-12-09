@@ -20,16 +20,14 @@ from zaic_2026_datamate.constants import (
     DEFAULT_SQL_TOP_K,
     DEFAULT_SQL_TOP_P,
 )
-from zaic_2026_datamate.grammar_builder import (
-    build_typed_sql_grammar,
-    extract_schema_identifiers,
-)
 from zaic_2026_datamate.profiling.profile_summarizer import (
     ChatMessage,
     LLMEngineProtocol,
 )
-from zaic_2026_datamate.schema_linking.context_builder import SchemaContextBuilder
 from zaic_2026_datamate.schema_linking.task_aligned_linker import SchemaLinkingResult
+from zaic_2026_datamate.sql_generation.grammar_builder import (
+    TYPED_SQL_STRUCTURE_GRAMMAR,
+)
 from zaic_2026_datamate.sql_generation.models import (
     QuestionItem,
     SQLAttempt,
@@ -49,6 +47,10 @@ from zaic_2026_datamate.sql_generation.sqlite_executor import (
     check_execution_anomalies,
 )
 
+_STATIC_TYPED_SQL_STRUCTURED_OUTPUT: dict[str, str] = {
+    "grammar": TYPED_SQL_STRUCTURE_GRAMMAR,
+}
+
 
 class SQLGenerator:
     """Batched single-model SQL generator with execution-guided multi-turn repair."""
@@ -65,8 +67,6 @@ class SQLGenerator:
         max_rows: int = DEFAULT_SQL_MAX_ROWS,
         abstain_on_zero_scalar: bool = True,
         use_structured_grammar: bool = True,
-        constrain_schema_identifiers: bool = True,
-        allow_quoted_alias: bool = False,
     ) -> None:
         self.llm_engine = llm_engine
         self.validator = validator or SQLValidator()
@@ -77,52 +77,13 @@ class SQLGenerator:
         self.max_rows = int(max_rows)
         self.abstain_on_zero_scalar = bool(abstain_on_zero_scalar)
         self.use_structured_grammar = bool(use_structured_grammar)
-        self.constrain_schema_identifiers = bool(constrain_schema_identifiers)
-        self.allow_quoted_alias = bool(allow_quoted_alias)
-
-    def _build_question_structured_output(
-        self,
-        linking_result: SchemaLinkingResult,
-        processed_metadata: dict[str, Any],
-        raw_profile: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Build a per-question post-</think> EBNF grammar spec from runtime metadata."""
-        identifiers: list[str] | None = None
-        if self.constrain_schema_identifiers:
-            if linking_result.final_linked_schema:
-                linked_source = (
-                    linking_result.canonical_schema
-                    or linking_result.final_linked_schema
-                )
-                identifiers = extract_schema_identifiers(
-                    linked_source,
-                    processed_metadata,
-                    raw_profile=raw_profile,
-                    include_remaining_columns=True,
-                )
-            else:
-                all_cols = SchemaContextBuilder().get_all_tables_and_columns(
-                    processed_metadata,
-                    raw_profile=raw_profile,
-                )
-                identifiers = extract_schema_identifiers(
-                    all_cols,
-                    processed_metadata,
-                    include_remaining_columns=False,
-                )
-
-        grammar = build_typed_sql_grammar(
-            identifiers=identifiers,
-            allow_quoted_alias=self.allow_quoted_alias,
-        )
-        return {"grammar": grammar}
 
     def _call_llm_batch(
         self,
         messages_batch: list[list[ChatMessage]],
         wave: int,
         *,
-        structured_outputs: list[dict[str, Any]] | None = None,
+        structured_outputs: dict[str, Any] | None = None,
     ) -> list[str]:
         """Run one batched thinking generation wave with fixed Qwen3.5 coding sampling."""
         if not messages_batch:
@@ -196,15 +157,8 @@ class SQLGenerator:
             for q, link_res in zip(questions, linking_results, strict=True)
         ]
 
-        per_question_structured_outputs: list[dict[str, Any]] | None = (
-            [
-                self._build_question_structured_output(
-                    link_res,
-                    processed_metadata=processed_metadata,
-                    raw_profile=raw_profile,
-                )
-                for link_res in linking_results
-            ]
+        structured_output_spec: dict[str, Any] | None = (
+            _STATIC_TYPED_SQL_STRUCTURED_OUTPUT
             if self.use_structured_grammar
             else None
         )
@@ -218,15 +172,10 @@ class SQLGenerator:
                 break
 
             batch_messages = [conversations[idx] for idx in pending_indices]
-            batch_structured = (
-                [per_question_structured_outputs[idx] for idx in pending_indices]
-                if per_question_structured_outputs is not None
-                else None
-            )
             raw_outputs = self._call_llm_batch(
                 batch_messages,
                 wave=wave,
-                structured_outputs=batch_structured,
+                structured_outputs=structured_output_spec,
             )
             if len(raw_outputs) != len(pending_indices):
                 raise RuntimeError(

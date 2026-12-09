@@ -252,6 +252,21 @@ def test_vllm_engine_per_request_structured_outputs_list(
     assert isinstance(chat_call.kwargs["sampling_params"], list)
     assert len(chat_call.kwargs["sampling_params"]) == 2
 
+    # Single shared dict produces one shared SamplingParams across the whole batch
+    captured_sampling.clear()
+    single_spec_outputs = engine.generate(
+        batch_messages,
+        mode="sql_gen",
+        enable_thinking=True,
+        structured_outputs={"grammar": 'root ::= "shared"'},
+    )
+    assert len(single_spec_outputs) == 2
+    assert len(captured_sampling) == 1
+    assert isinstance(captured_sampling[0]["structured_outputs"], StructuredOutputsParams)
+    assert captured_sampling[0]["structured_outputs"].grammar == 'root ::= "shared"'
+    shared_chat_call = fake_llm_instance.chat.call_args
+    assert isinstance(shared_chat_call.kwargs["sampling_params"], dict)
+
     with pytest.raises(ValueError, match="must match prompt batch size"):
         engine.generate(
             batch_messages,
