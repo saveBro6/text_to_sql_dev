@@ -27,10 +27,6 @@ from zaic_2026_datamate.constants import (
     SCHEMA_LINKING_RETRY_COLUMN_MISMATCH_TEMPLATE,
     SCHEMA_LINKING_RETRY_GUIDANCE_TEMPLATE,
     SCHEMA_LINKING_RETRY_VALUE_MISMATCH_TEMPLATE,
-    STATUS_ENUM_MAX_DISTINCT,
-    STATUS_NAME_OR_SUMMARY_REGEX,
-    STATUS_VALUE_MIN_HITS,
-    STATUS_VALUE_REGEX,
 )
 from zaic_2026_datamate.profiling.profile_manager import (
     ProfilingResult,
@@ -38,6 +34,9 @@ from zaic_2026_datamate.profiling.profile_manager import (
 )
 from zaic_2026_datamate.profiling.value_indexer import normalize_text
 from zaic_2026_datamate.schema_linking.ast_parser import SQLASTExtractor
+from zaic_2026_datamate.schema_linking.column_signals import (
+    is_status_column as _is_status_column,
+)
 from zaic_2026_datamate.schema_linking.context_builder import (
     SchemaContextBuilder,
     SchemaVariant,
@@ -93,6 +92,7 @@ class VariantExecutionTrace:
     retry_count: int
     fields_harvested: set[str]
     literals_extracted: set[str]
+    description: str = ""
     mismatches_detected: list[tuple[str, list[str]]] = field(default_factory=list)
 
 
@@ -141,6 +141,7 @@ class SchemaLinkingResult:
             "variant_traces": [
                 {
                     "case_name": t.case_name,
+                    "description": t.description,
                     "profile_type": t.profile_type,
                     "retry_count": t.retry_count,
                     "fields": sorted(t.fields_harvested),
@@ -327,52 +328,7 @@ class TaskAlignedSchemaLinker:
         raw_col_meta: dict[str, Any] | None = None,
     ) -> bool:
         """Detect low-cardinality transaction status columns using value-based and semantic signals."""
-        raw_meta = raw_col_meta if isinstance(raw_col_meta, dict) else {}
-        data_format = str(
-            col_meta.get("data_format") or raw_meta.get("data_format") or ""
-        ).upper()
-        if data_format in {"INTEGER", "REAL", "ISO_DATE", "ISO_DATETIME", "EMPTY"}:
-            return False
-
-        distinct_raw = col_meta.get("distinct_count")
-        if distinct_raw is None:
-            distinct_raw = raw_meta.get("distinct_count")
-        if not isinstance(distinct_raw, (int, float)):
-            return False
-        distinct_count = int(distinct_raw)
-        if not (2 <= distinct_count <= STATUS_ENUM_MAX_DISTINCT):
-            return False
-
-        values: list[str] = []
-        top_samples = col_meta.get("top_10_samples") or raw_meta.get("top_10_samples")
-        if isinstance(top_samples, dict) and top_samples:
-            values = [str(k) for k in top_samples if k is not None]
-        else:
-            sample_vals = col_meta.get("sample_values") or raw_meta.get("sample_values")
-            if isinstance(sample_vals, (list, tuple)):
-                values = [str(v) for v in sample_vals if v is not None]
-
-        if not values:
-            return False
-
-        hits = sum(1 for val in values if STATUS_VALUE_REGEX.search(val))
-        if hits >= STATUS_VALUE_MIN_HITS:
-            return True
-
-        if hits >= 1:
-            summary_text = " ".join(
-                str(part)
-                for part in (
-                    col_name,
-                    col_meta.get("minimal_profile") or "",
-                    col_meta.get("maximal_profile") or "",
-                )
-                if part
-            )
-            if STATUS_NAME_OR_SUMMARY_REGEX.search(summary_text):
-                return True
-
-        return False
+        return _is_status_column(col_name, col_meta, raw_col_meta)
 
     def preserve_linking_keys(
         self,
@@ -982,6 +938,9 @@ class TaskAlignedSchemaLinker:
                     )
                     if not st["current_schema"].issubset(variant.schema_cols):
                         schema_in_sys = False
+                    rulebook_in_sys = bool(
+                        variant.extra_metadata.get("rulebook_in_system", False)
+                    )
 
                     reprompt_guidance = SCHEMA_LINKING_RETRY_GUIDANCE_TEMPLATE.format(
                         previous_sql=test_sql,
@@ -1001,6 +960,7 @@ class TaskAlignedSchemaLinker:
                         ),
                         reprompt_warning=reprompt_guidance,
                         schema_in_system=schema_in_sys,
+                        rulebook_in_system=rulebook_in_sys,
                     )
                     st["retry_messages"] = retry_msgs
                     retry_indices.append(st_idx)
@@ -1053,6 +1013,7 @@ class TaskAlignedSchemaLinker:
                         retry_count=st["retry_count"],
                         fields_harvested=set(st["fields_harvested"]),
                         literals_extracted=set(st["literals_extracted"]),
+                        description=variant.description,
                         mismatches_detected=list(st["mismatches_detected"]),
                     )
                 )

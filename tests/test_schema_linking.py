@@ -19,6 +19,10 @@ from zaic_2026_datamate.constants import (
 from zaic_2026_datamate.profiling.value_indexer import HybridValueIndexer
 from zaic_2026_datamate.profiling.vector_indexer import SemanticVectorIndexer
 from zaic_2026_datamate.schema_linking.cli import build_parser
+from zaic_2026_datamate.schema_linking.column_signals import (
+    get_full_distinct_values,
+    is_status_column,
+)
 from zaic_2026_datamate.schema_linking.context_builder import (
     SchemaContextBuilder,
     _is_pure_temporal_phrase,
@@ -1184,4 +1188,222 @@ def test_preserve_linking_keys_keeps_value_based_status_columns() -> None:
     assert "SoBanHang.Kết quả" in preserved
     assert "SoBanHang.Ghi chú TT" in preserved
     assert "SoBanHang.Tên hàng" not in preserved
+
+
+def test_column_signals_get_full_distinct_values() -> None:
+    """Verify get_full_distinct_values returns frequency-ordered complete sets and None otherwise."""
+    col_meta = {
+        "data_format": "STRING",
+        "distinct_count": 3,
+        "top_10_samples": {"Đã hủy": 20, "Hoàn thành": 500, "Đổi trả": 50},
+    }
+    assert is_status_column("Trạng thái", col_meta) is True
+    assert get_full_distinct_values(col_meta) == ["Hoàn thành", "Đổi trả", "Đã hủy"]
+
+    # Fallback to raw_col_meta and sample_values
+    assert get_full_distinct_values(
+        {},
+        {"distinct_count": 2, "sample_values": ["Hoàn thành", "Đã hủy"]},
+    ) == ["Hoàn thành", "Đã hủy"]
+
+    # Incomplete samples -> None
+    assert get_full_distinct_values(
+        {"distinct_count": 4, "top_10_samples": {"Hoàn thành": 100, "Đã hủy": 10}}
+    ) is None
+
+    # Distinct count out of bounds or invalid type -> None
+    assert get_full_distinct_values(
+        {"distinct_count": 11, "sample_values": [f"v{i}" for i in range(11)]}
+    ) is None
+    assert get_full_distinct_values(
+        {"distinct_count": 1, "top_10_samples": {"Xong": 100}}
+    ) is None
+    assert get_full_distinct_values({"distinct_count": True, "sample_values": ["a"]}) is None
+
+
+def test_small_db_fast_path_full_rulebook_in_system_and_description() -> None:
+    """Verify fast path injects full rulebook before README in system message and sets description."""
+    metadata, raw_profile = _build_sample_schema()
+    val_idx, vec_idx = _build_indexers(metadata)
+    readme = "# Shop\n## Quy ước nghiệp vụ\n- Doanh thu tính bằng VNĐ."
+    full_rulebook = (
+        "## 1. Doanh thu\nBỏ đơn hủy và đơn trả.\n\n"
+        "## 2. Thời gian\nDịp Tết tra bảng calendar.\n\n"
+        "## 5. Kho\nLãi ròng trừ chi phí."
+    )
+    try:
+        builder = SchemaContextBuilder(small_db_max_cols=25, enable_small_db_fast_path=True)
+        variants = builder.build_variants(
+            question="Doanh thu của 'Trà sữa trân châu (L)' là bao nhiêu?",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            business_readme=readme,
+            rulebook_text=full_rulebook,
+            cases="ce",
+        )
+        assert len(variants) == 1
+        v = variants[0]
+        sys_msg = v.messages[0]["content"]
+        usr_msg = v.messages[1]["content"]
+
+        assert "Quy tắc nghiệp vụ (Rulebook):" in sys_msg
+        assert "## 5. Kho\nLãi ròng trừ chi phí." in sys_msg
+        assert "Quy ước nghiệp vụ (từ README):" in sys_msg
+        assert sys_msg.index("Quy tắc nghiệp vụ (Rulebook):") < sys_msg.index(
+            "Quy ước nghiệp vụ (từ README):"
+        )
+        assert "Quy tắc nghiệp vụ liên quan:" not in usr_msg
+        assert "Giá trị khớp trong CSDL:" in usr_msg
+        assert v.extra_metadata.get("rulebook_in_system") is True
+        assert (
+            v.description
+            == "full_schema, maximal_profile, readme, full_rulebook, grounded_values"
+        )
+
+        # Empty rulebook_text with FAISS-indexed rulebook falls back to user top-k
+        vec_with_rules = SemanticVectorIndexer(
+            model_path="stub-embedder",
+            embedder=_DeterministicEmbedder(),
+        )
+        vec_with_rules.build_index(
+            processed_metadata=metadata,
+            rulebook_text=full_rulebook,
+            readme_text="",
+        )
+        fb_variants = builder.build_variants(
+            question="Doanh thu quý 4 là bao nhiêu?",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_with_rules,
+            raw_profile=raw_profile,
+            business_readme="",
+            rulebook_text="",
+            cases="ce",
+        )
+        fb_v = fb_variants[0]
+        assert fb_v.extra_metadata.get("rulebook_in_system") is False
+        assert "Quy tắc nghiệp vụ (Rulebook):" not in fb_v.messages[0]["content"]
+        assert "Quy tắc nghiệp vụ liên quan:" in fb_v.messages[1]["content"]
+        assert fb_v.description == "full_schema, maximal_profile, rulebook_top_k"
+    finally:
+        val_idx.close()
+
+
+def test_variant_descriptions_and_to_dict_serialization() -> None:
+    """Verify per-case descriptions reflect active components and serialize into variant_traces."""
+    metadata, raw_profile = _build_sample_schema()
+    val_idx, vec_idx = _build_indexers(metadata)
+    readme = "# Shop\n## Quy ước\n- Giá chưa gồm VAT."
+    rulebook = "## 1. Doanh thu\nBỏ đơn hủy."
+    try:
+        builder = SchemaContextBuilder(enable_small_db_fast_path=False)
+        variants = builder.build_variants(
+            question="Doanh thu của 'Trà sữa trân châu (L)'?",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            business_readme=readme,
+            rulebook_text=rulebook,
+            cases="ace",
+        )
+        by_name = {v.case_name: v for v in variants}
+        assert (
+            by_name["case_a"].description
+            == "focused_schema, minimal_profile, top_5_values, status_distinct_values"
+        )
+        assert (
+            by_name["case_c"].description
+            == "full_schema, minimal_profile, top_5_values, status_distinct_values, readme"
+        )
+        assert (
+            by_name["case_e"].description
+            == "focused_schema, maximal_profile, readme, rulebook_top_k, grounded_values"
+        )
+
+        # Verify to_dict persists description on every variant_trace entry
+        stub_llm = _StubSQLEngine(
+            wave_responses=[
+                [
+                    'SELECT SUM(T1."amount") FROM "orders" AS T1;',
+                    'SELECT SUM(T1."amount") FROM "orders" AS T1;',
+                ]
+            ]
+        )
+        linker = TaskAlignedSchemaLinker(
+            llm_engine=stub_llm,
+            context_builder=builder,
+            max_retries=0,
+        )
+        result = linker.link_schema(
+            question="Doanh thu của 'Trà sữa trân châu (L)'?",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            business_readme=readme,
+            rulebook_text=rulebook,
+            cases="ce",
+        )
+        serialized = result.to_dict(question_id="q_desc")
+        traces_by_case = {t["case_name"]: t for t in serialized["variant_traces"]}
+        assert (
+            traces_by_case["case_c"]["description"]
+            == "full_schema, minimal_profile, top_5_values, status_distinct_values, readme"
+        )
+        assert (
+            traces_by_case["case_e"]["description"]
+            == "focused_schema, maximal_profile, readme, rulebook_top_k, grounded_values"
+        )
+    finally:
+        val_idx.close()
+
+
+def test_small_db_fast_path_retry_preserves_rulebook_in_system() -> None:
+    """Verify retry wave keeps full rulebook in system message for small-DB fast path."""
+    metadata, raw_profile = _build_sample_schema()
+    val_idx, vec_idx = _build_indexers(metadata)
+    rulebook = "## 1. Doanh thu\nBỏ đơn hủy và đơn trả."
+    try:
+        stub_llm = _StubSQLEngine(
+            wave_responses=[
+                [
+                    (
+                        'SELECT T1."order_id" FROM "orders" AS T1 '
+                        "WHERE T1.\"status\" = 'Trà sữa trân châu (L)';"
+                    )
+                ],
+                [
+                    (
+                        'SELECT T1."product_id" FROM "products" AS T1 '
+                        "WHERE T1.\"product_name\" = 'Trà sữa trân châu (L)';"
+                    )
+                ],
+            ]
+        )
+        builder = SchemaContextBuilder(small_db_max_cols=25, enable_small_db_fast_path=True)
+        linker = TaskAlignedSchemaLinker(
+            llm_engine=stub_llm,
+            context_builder=builder,
+            max_retries=1,
+        )
+        result = linker.link_schema(
+            question="Thông tin 'Trà sữa trân châu (L)'?",
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            rulebook_text=rulebook,
+            cases="ce",
+        )
+        assert result.total_retries == 1
+        assert len(stub_llm.calls) == 2
+        retry_msgs = stub_llm.calls[1]["prompts"][0]
+        assert "Quy tắc nghiệp vụ (Rulebook):" in retry_msgs[0]["content"]
+        assert "Quy tắc nghiệp vụ liên quan:" not in retry_msgs[1]["content"]
+    finally:
+        val_idx.close()
+
 

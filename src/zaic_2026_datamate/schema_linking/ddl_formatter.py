@@ -15,8 +15,15 @@ from zaic_2026_datamate.constants import (
     DEFAULT_DDL_MAX_SAMPLES,
     DEFAULT_MAXIMAL_DDL_MAX_CHARS,
     DEFAULT_MINIMAL_DDL_MAX_CHARS,
+    DEFAULT_MINIMAL_DDL_TOP_VALUES,
 )
 from zaic_2026_datamate.ingestion.sql_utils import quote_ident
+from zaic_2026_datamate.schema_linking.column_signals import (
+    _extract_distinct_count,
+    _extract_ordered_raw_values,
+    get_full_distinct_values,
+    is_status_column,
+)
 
 _C0_CONTROL_RE: re.Pattern[str] = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _WHITESPACE_AND_BREAKS_RE: re.Pattern[str] = re.compile(r"[\r\n\u2028\u2029\s]+")
@@ -34,6 +41,23 @@ _VALID_SQLITE_AFFINITIES: frozenset[str] = frozenset({
     "TEXT",
     "NUMERIC",
     "BLOB",
+})
+_VALID_DATA_FORMATS: frozenset[str] = frozenset({
+    "INTEGER",
+    "REAL",
+    "ISO_DATE",
+    "ISO_DATETIME",
+    "EMPTY",
+    "JSON_STRING",
+    "PERCENT_STRING",
+    "FREE_TEXT",
+    "FIXED_CODE",
+    "STRING",
+})
+_MINIMAL_TOP_VALUE_TYPES: frozenset[str] = frozenset({
+    "STRING",
+    "FIXED_CODE",
+    "TEXT",
 })
 
 
@@ -163,30 +187,40 @@ def _normalize_sqlite_type(raw_type: Any) -> str:
     return "TEXT"
 
 
-def _extract_sample_values(
+def _resolve_minimal_col_type(
     col_meta: dict[str, Any],
     raw_col_meta: dict[str, Any],
-    max_samples: int,
+) -> str:
+    """Resolve DDL column type for minimal_profile using allowlisted DATA_FORMAT with SQLite fallback."""
+    raw_fmt = col_meta.get("data_format") or raw_col_meta.get("data_format")
+    if isinstance(raw_fmt, str):
+        cleaned = raw_fmt.strip().upper()
+        if cleaned in _VALID_DATA_FORMATS:
+            return cleaned
+    return _normalize_sqlite_type(
+        col_meta.get("sqlite_type") or raw_col_meta.get("sqlite_type")
+    )
+
+
+def _resolve_bool_flag(
+    col_meta: dict[str, Any],
+    raw_col_meta: dict[str, Any],
+    key: str,
+) -> bool:
+    """Resolve a boolean metadata flag from col_meta with explicit None fallback to raw_col_meta."""
+    val = col_meta.get(key)
+    if val is None:
+        val = raw_col_meta.get(key)
+    return bool(val)
+
+
+def _format_quoted_values(
+    raw_items: list[str],
+    max_items: int,
     max_sample_chars: int,
 ) -> list[str]:
-    """Extract sanitized, single-quoted sample/enum values for a column."""
-    if max_samples <= 0:
-        return []
-
-    raw_items: list[Any] = []
-    top_samples = col_meta.get("top_10_samples") or raw_col_meta.get("top_10_samples")
-    if isinstance(top_samples, dict) and top_samples:
-        ordered = sorted(
-            top_samples.items(),
-            key=lambda kv: (-int(kv[1]) if isinstance(kv[1], (int, float)) else 0, str(kv[0])),
-        )
-        raw_items = [k for k, _ in ordered]
-    else:
-        sample_vals = col_meta.get("sample_values") or raw_col_meta.get("sample_values")
-        if isinstance(sample_vals, (list, tuple)):
-            raw_items = list(sample_vals)
-
-    if not raw_items:
+    """Sanitize, deduplicate, and SQL-single-quote a sequence of raw string values."""
+    if max_items <= 0 or not raw_items:
         return []
 
     formatted: list[str] = []
@@ -198,9 +232,85 @@ def _extract_sample_values(
         seen.add(sanitized)
         escaped = sanitized.replace("'", "''")
         formatted.append(f"'{escaped}'")
-        if len(formatted) >= max_samples:
+        if len(formatted) >= max_items:
             break
     return formatted
+
+
+def _extract_sample_values(
+    col_meta: dict[str, Any],
+    raw_col_meta: dict[str, Any],
+    max_samples: int,
+    max_sample_chars: int,
+) -> list[str]:
+    """Extract sanitized, single-quoted sample/enum values for a column."""
+    if max_samples <= 0:
+        return []
+    raw_items = _extract_ordered_raw_values(col_meta, raw_col_meta)
+    return _format_quoted_values(
+        raw_items,
+        max_items=max_samples,
+        max_sample_chars=max_sample_chars,
+    )
+
+
+def _build_minimal_values_line(
+    col_name: str,
+    col_type: str,
+    col_meta: dict[str, Any],
+    raw_col_meta: dict[str, Any],
+    top_n: int,
+    max_sample_chars: int,
+) -> str:
+    """Build the optional value-hint comment line for a minimal_profile column.
+
+    Status columns receive their complete DISTINCT value list when fully covered
+    by profiled metadata. Other eligible non-unique, non-free-text STRING,
+    FIXED_CODE, or TEXT columns receive either full values (when distinct_count
+    is in [2, top_n]) or Top-N frequent values.
+    """
+    if is_status_column(col_name, col_meta, raw_col_meta):
+        full_vals = get_full_distinct_values(col_meta, raw_col_meta)
+        if full_vals:
+            formatted = _format_quoted_values(
+                full_vals,
+                max_items=len(full_vals),
+                max_sample_chars=max_sample_chars,
+            )
+            if formatted:
+                line = f"  -- Values: {', '.join(formatted)}"
+                if len(formatted) == len(full_vals):
+                    dc = len(full_vals)
+                    line = f"{line} (đủ {dc}/{dc})"
+                return line
+
+    if top_n <= 0 or col_type not in _MINIMAL_TOP_VALUE_TYPES:
+        return ""
+    if _resolve_bool_flag(col_meta, raw_col_meta, "is_unique"):
+        return ""
+    if _resolve_bool_flag(col_meta, raw_col_meta, "is_free_text"):
+        return ""
+
+    distinct_count = _extract_distinct_count(col_meta, raw_col_meta)
+    if distinct_count is not None and distinct_count <= 1:
+        return ""
+
+    formatted = _extract_sample_values(
+        col_meta=col_meta,
+        raw_col_meta=raw_col_meta,
+        max_samples=top_n,
+        max_sample_chars=max_sample_chars,
+    )
+    if not formatted:
+        return ""
+
+    if (
+        distinct_count is not None
+        and 1 < distinct_count <= top_n
+        and len(formatted) == distinct_count
+    ):
+        return f"  -- Values: {', '.join(formatted)} (đủ {distinct_count}/{distinct_count})"
+    return f"  -- Top {top_n}: {', '.join(formatted)}"
 
 
 def _strip_redundant_maximal_tails(
@@ -473,6 +583,7 @@ def format_schema_ddl(
     max_desc_len: int | None = None,
     max_samples: int = DEFAULT_DDL_MAX_SAMPLES,
     max_sample_chars: int = DEFAULT_DDL_MAX_SAMPLE_CHARS,
+    minimal_top_values: int = DEFAULT_MINIMAL_DDL_TOP_VALUES,
 ) -> str:
     """Format selected schema columns into valid SQLite CREATE TABLE DDL with inline comments.
 
@@ -487,6 +598,8 @@ def format_schema_ddl(
         max_desc_len: Optional maximum inline comment length override.
         max_samples: Maximum sample values rendered per column in maximal/full modes.
         max_sample_chars: Maximum character length per sanitized sample literal.
+        minimal_top_values: Maximum Top-N frequent values rendered for eligible
+            columns in minimal_profile mode.
 
     Returns:
         Valid SQLite DDL string parseable by `sqlglot.parse(..., read="sqlite")`.
@@ -535,12 +648,11 @@ def format_schema_ddl(
                 raw_tbl_cols.get(col, {}) if isinstance(raw_tbl_cols, dict) else {}
             )
 
-            col_type = _normalize_sqlite_type(
-                col_meta.get("sqlite_type") or raw_col_meta.get("sqlite_type")
-            )
-
-            sample_values: list[str] = []
+            values_line = ""
             if is_maximal:
+                col_type = _normalize_sqlite_type(
+                    col_meta.get("sqlite_type") or raw_col_meta.get("sqlite_type")
+                )
                 sample_values = _extract_sample_values(
                     col_meta=col_meta,
                     raw_col_meta=raw_col_meta,
@@ -563,12 +675,17 @@ def format_schema_ddl(
                     else DEFAULT_MAXIMAL_DDL_MAX_CHARS
                 )
                 comment = sanitize_sql_comment(cleaned_desc, max_len=limit)
+                if sample_values:
+                    distinct_val = _extract_distinct_count(col_meta, raw_col_meta)
+                    values_line = f"  -- Values: {', '.join(sample_values)}"
+                    if (
+                        distinct_val is not None
+                        and 1 < distinct_val <= max_samples
+                        and len(sample_values) == distinct_val
+                    ):
+                        values_line = f"{values_line} (đủ {distinct_val}/{distinct_val})"
             elif profile_type == "minimal_profile":
-                data_format = sanitize_sql_comment(
-                    col_meta.get("data_format")
-                    or raw_col_meta.get("data_format")
-                    or "STRING"
-                )
+                col_type = _resolve_minimal_col_type(col_meta, raw_col_meta)
                 raw_desc = (
                     col_meta.get("minimal_profile")
                     or col_meta.get("maximal_profile")
@@ -579,10 +696,19 @@ def format_schema_ddl(
                     if max_desc_len is not None
                     else DEFAULT_MINIMAL_DDL_MAX_CHARS
                 )
-                prefix = f"[{data_format}] " if data_format else ""
-                combined = f"{prefix}{raw_desc}" if raw_desc else prefix.strip()
-                comment = sanitize_sql_comment(combined, max_len=limit)
+                comment = sanitize_sql_comment(raw_desc, max_len=limit)
+                values_line = _build_minimal_values_line(
+                    col_name=col,
+                    col_type=col_type,
+                    col_meta=col_meta,
+                    raw_col_meta=raw_col_meta,
+                    top_n=minimal_top_values,
+                    max_sample_chars=max_sample_chars,
+                )
             else:
+                col_type = _normalize_sqlite_type(
+                    col_meta.get("sqlite_type") or raw_col_meta.get("sqlite_type")
+                )
                 raw_desc = (
                     col_meta.get("minimal_profile")
                     or col_meta.get("maximal_profile")
@@ -601,18 +727,7 @@ def format_schema_ddl(
             else:
                 lines.append(f"  {quoted_col} {col_type}{comma}")
 
-            if is_maximal and sample_values:
-                distinct_val = col_meta.get("distinct_count")
-                if distinct_val is None and isinstance(raw_col_meta, dict):
-                    distinct_val = raw_col_meta.get("distinct_count")
-                values_line = f"  -- Values: {', '.join(sample_values)}"
-                if (
-                    isinstance(distinct_val, (int, float))
-                    and 1 < int(distinct_val) <= max_samples
-                    and len(sample_values) == int(distinct_val)
-                ):
-                    dc_int = int(distinct_val)
-                    values_line = f"{values_line} (đủ {dc_int}/{dc_int})"
+            if values_line:
                 lines.append(values_line)
 
         lines.append(");")

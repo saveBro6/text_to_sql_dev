@@ -40,6 +40,8 @@ def _sample_metadata_and_profile() -> tuple[dict[str, Any], dict[str, Any]]:
             ),
             "sqlite_type": "TEXT",
             "data_format": "FIXED_CODE",
+            "is_unique": True,
+            "distinct_count": 12450,
             "top_10_samples": {"HD00000001": 1, "HD00000002": 1},
             "sample_values": ["HD00000001", "HD00000002"],
             "join_candidates": [
@@ -66,6 +68,7 @@ def _sample_metadata_and_profile() -> tuple[dict[str, Any], dict[str, Any]]:
             ),
             "sqlite_type": "TEXT",
             "data_format": "STRING",
+            "distinct_count": 3,
             "top_10_samples": {
                 "Đã hủy": 120,
                 "Hoàn thành": 11500,
@@ -250,9 +253,13 @@ def test_format_schema_ddl_minimal_profile_is_valid_sqlite() -> None:
     _assert_valid_sqlite_ddl(ddl, expected_table_count=2)
     assert 'CREATE TABLE "DanhSachHoaDon" ( -- 12,450 rows | unified from: HoaDon_1, HoaDon_2' in ddl
     assert 'CREATE TABLE "Chi tiết đơn hàng" ( -- 35,200 rows' in ddl
-    assert '[FIXED_CODE]' in ddl
-    assert '[STRING]' in ddl
-    assert '-- Values:' not in ddl
+    assert '"Mã hóa đơn" FIXED_CODE,' in ddl
+    assert '"Trạng thái" STRING' in ddl
+    assert '"Thành tiền" REAL' in ddl
+    assert '[FIXED_CODE]' not in ddl
+    assert '[STRING]' not in ddl
+    assert "  -- Values: 'Hoàn thành', 'Hoàn trả', 'Đã hủy' (đủ 3/3)" in ddl
+    assert '-- Top 5:' not in ddl
     assert '-- Relationships:' not in ddl
 
 
@@ -561,4 +568,151 @@ def test_ddl_formatter_renders_all_up_to_10_enum_values_with_full_badge() -> Non
     )
     assert "'đang gửi'" in ddl
     assert "(đủ 9/9)" in ddl
+
+
+def test_format_schema_ddl_minimal_profile_top5_and_exclusions() -> None:
+    """Verify minimal_profile renders Top 5 / full <=5 values only for eligible text/code columns."""
+    processed_metadata: dict[str, Any] = {
+        "ban_hang.Nội dung": {
+            "minimal_profile": "Tên hàng hóa.",
+            "sqlite_type": "TEXT",
+            "data_format": "STRING",
+            "is_unique": False,
+            "is_free_text": False,
+            "distinct_count": 20,
+            "top_10_samples": {
+                "Mì Hảo Hảo": 100,
+                "Trứng gà": 90,
+                "Aquafina": 80,
+                "Vinamilk": 70,
+                "Sting": 60,
+                "Coca Cola": 50,
+            },
+        },
+        "ban_hang.Mã chi nhánh": {
+            "minimal_profile": "Mã chi nhánh bán hàng.",
+            "sqlite_type": "TEXT",
+            "data_format": "FIXED_CODE",
+            "is_unique": False,
+            "is_free_text": False,
+            "distinct_count": 3,
+            "top_10_samples": {"CN01": 500, "CN02": 300, "CN03": 200},
+        },
+        "ban_hang.Danh mục": {
+            "minimal_profile": "Danh mục sản phẩm.",
+            "sqlite_type": "TEXT",
+            "distinct_count": 12,
+            "top_10_samples": {"Đồ uống": 50, "Thực phẩm": 40},
+        },
+        "ban_hang.Ghi chú": {
+            "minimal_profile": "Ghi chú tự do.",
+            "sqlite_type": "TEXT",
+            "data_format": "STRING",
+            "top_10_samples": {"Giao buổi sáng": 10, "Khách quen": 5},
+        },
+        "ban_hang.Đơn vị": {
+            "minimal_profile": "Đơn vị mặc định.",
+            "sqlite_type": "TEXT",
+            "data_format": "STRING",
+            "is_unique": False,
+            "is_free_text": False,
+            "distinct_count": 1,
+            "top_10_samples": {"Cái": 1000},
+        },
+        "ban_hang.Giá bán": {
+            "minimal_profile": "Đơn giá bán.",
+            "sqlite_type": "INTEGER",
+            "data_format": "INTEGER",
+            "distinct_count": 50,
+            "top_10_samples": {"10000": 200, "20000": 150},
+        },
+        "ban_hang.Ngày tháng": {
+            "minimal_profile": "Ngày bán hàng.",
+            "sqlite_type": "TEXT",
+            "data_format": "ISO_DATE",
+            "distinct_count": 100,
+            "top_10_samples": {"2026-01-01": 50, "2026-01-02": 40},
+        },
+    }
+    raw_profile: dict[str, Any] = {
+        "tables": {
+            "ban_hang": {
+                "row_count": 1000,
+                "columns": {
+                    "Ghi chú": {
+                        "is_unique": False,
+                        "is_free_text": True,
+                        "distinct_count": 500,
+                    },
+                },
+            }
+        }
+    }
+
+    ddl = format_schema_ddl(
+        set(processed_metadata.keys()),
+        profile_type="minimal_profile",
+        processed_metadata=processed_metadata,
+        raw_profile=raw_profile,
+        include_relationships=False,
+    )
+
+    _assert_valid_sqlite_ddl(ddl, expected_table_count=1)
+    assert (
+        "  -- Top 5: 'Mì Hảo Hảo', 'Trứng gà', 'Aquafina', 'Vinamilk', 'Sting'"
+        in ddl
+    )
+    assert "'Coca Cola'" not in ddl
+    assert "  -- Values: 'CN01', 'CN02', 'CN03' (đủ 3/3)" in ddl
+    assert '"Danh mục" TEXT,' in ddl
+    assert "  -- Top 5: 'Đồ uống', 'Thực phẩm'" in ddl
+    assert '"Ngày tháng" ISO_DATE' in ddl
+    # Excluded columns must not render sample lines
+    assert "'Giao buổi sáng'" not in ddl
+    assert "'Cái'" not in ddl
+    assert "'10000'" not in ddl
+    assert "'2026-01-01'" not in ddl
+
+
+def test_format_schema_ddl_minimal_profile_invalid_format_fallback_and_truncation_guard() -> None:
+    """Verify non-allowlisted DATA_FORMAT falls back safely and truncation omits full badge."""
+    long_prefix = "Trạng thái hoàn thành giao dịch số "
+    metadata: dict[str, Any] = {
+        "orders.bad_fmt": {
+            "minimal_profile": "Keyword format.",
+            "sqlite_type": "INTEGER",
+            "data_format": "SELECT",
+        },
+        "orders.injected_fmt": {
+            "minimal_profile": "Injected format.",
+            "sqlite_type": "TEXT",
+            "data_format": "TEXT; DROP TABLE users;--",
+        },
+        "orders.status": {
+            "minimal_profile": "Trạng thái đơn hàng.",
+            "sqlite_type": "TEXT",
+            "data_format": "STRING",
+            "distinct_count": 2,
+            "top_10_samples": {
+                f"{long_prefix}A1": 100,
+                f"{long_prefix}A2": 50,
+            },
+        },
+    }
+
+    ddl = format_schema_ddl(
+        set(metadata.keys()),
+        profile_type="minimal_profile",
+        processed_metadata=metadata,
+        include_relationships=False,
+        max_sample_chars=20,
+    )
+
+    _assert_valid_sqlite_ddl(ddl, expected_table_count=1)
+    assert '"bad_fmt" INTEGER,' in ddl
+    assert '"injected_fmt" TEXT,' in ddl
+    # Both values truncate to identical string -> len(formatted) == 1 != 2 -> no (đủ 2/2) badge
+    assert "(đủ 2/2)" not in ddl
+    assert "  -- Values: " in ddl
+
 

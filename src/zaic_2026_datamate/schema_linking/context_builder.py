@@ -93,10 +93,33 @@ class SchemaVariant:
     profile_type: str
     messages: list[dict[str, str]]
     formatted_prompt: str
+    description: str = ""
     sme_context: str = ""
     rulebook_context: str = ""
     grounded_literals: list[dict[str, Any]] = field(default_factory=list)
     extra_metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def _describe_variant_components(
+    *,
+    schema_scope: str,
+    profile_type: str,
+    readme: str,
+    rulebook: str,
+    rulebook_scope: str,
+    grounded_literals: list[dict[str, Any]],
+    profile_extras: tuple[str, ...] = (),
+) -> str:
+    """Join schema scope, profile mode/features, and non-empty context components with ', '."""
+    parts: list[str] = [schema_scope, profile_type]
+    parts.extend(profile_extras)
+    if readme and readme.strip():
+        parts.append("readme")
+    if rulebook and rulebook.strip():
+        parts.append(rulebook_scope)
+    if _format_grounded_values_block(grounded_literals):
+        parts.append("grounded_values")
+    return ", ".join(parts)
 
 
 def parse_case_spec(
@@ -857,6 +880,7 @@ class SchemaContextBuilder:
         grounded_literals: list[dict[str, Any]] | None = None,
         reprompt_warning: str = "",
         schema_in_system: bool = False,
+        rulebook_in_system: bool = False,
     ) -> tuple[list[dict[str, str]], str]:
         """Build prefix-cache-friendly [system, user] messages and concatenated prompt string."""
         ddl_text = format_schema_ddl(
@@ -866,11 +890,15 @@ class SchemaContextBuilder:
             raw_profile=raw_profile,
         )
 
-        # Static system prefix (identical across all questions of a business)
+        # Static system prefix (split-level rulebook first, then per-business README and DDL)
         system_parts: list[str] = [
             SCHEMA_LINKING_SYSTEM_PROMPT,
             DATA_INSTRUCTION_SEPARATION_DIRECTIVE,
         ]
+        if rulebook_in_system and rulebook_context and rulebook_context.strip():
+            system_parts.append(
+                f"Quy tắc nghiệp vụ (Rulebook):\n{rulebook_context.strip()}"
+            )
         if readme_notes and readme_notes.strip():
             system_parts.append(
                 f"Quy ước nghiệp vụ (từ README):\n{readme_notes.strip()}"
@@ -889,7 +917,7 @@ class SchemaContextBuilder:
         if grounded_block:
             user_parts.append(f"Giá trị khớp trong CSDL:\n{grounded_block}")
 
-        if rulebook_context and rulebook_context.strip():
+        if not rulebook_in_system and rulebook_context and rulebook_context.strip():
             user_parts.append(
                 f"Quy tắc nghiệp vụ liên quan:\n{rulebook_context.strip()}"
             )
@@ -1034,11 +1062,19 @@ class SchemaContextBuilder:
                 processed_metadata=processed_metadata,
                 raw_profile=raw_profile,
             )
-            rule_ctx = self._retrieve_rulebook_context(
-                question=question,
-                vector_indexer=vector_indexer,
-                rulebook_text=rulebook_text,
-            )
+            full_rulebook = (rulebook_text or "").strip()
+            if full_rulebook:
+                rule_ctx = full_rulebook
+                rulebook_in_sys = True
+                rulebook_scope = "full_rulebook"
+            else:
+                rule_ctx = self._retrieve_rulebook_context(
+                    question=question,
+                    vector_indexer=vector_indexer,
+                    rulebook_text="",
+                )
+                rulebook_in_sys = False
+                rulebook_scope = "rulebook_top_k"
             messages, formatted_prompt = self.build_variant_messages(
                 question=question,
                 schema_cols=full_schema,
@@ -1050,6 +1086,15 @@ class SchemaContextBuilder:
                 rulebook_context=rule_ctx,
                 grounded_literals=focused_ctx.grounded_literals,
                 schema_in_system=True,
+                rulebook_in_system=rulebook_in_sys,
+            )
+            description = _describe_variant_components(
+                schema_scope="full_schema",
+                profile_type="maximal_profile",
+                readme=fast_readme,
+                rulebook=rule_ctx,
+                rulebook_scope=rulebook_scope,
+                grounded_literals=focused_ctx.grounded_literals,
             )
             return [
                 SchemaVariant(
@@ -1058,12 +1103,14 @@ class SchemaContextBuilder:
                     profile_type="maximal_profile",
                     messages=messages,
                     formatted_prompt=formatted_prompt,
+                    description=description,
                     sme_context=fast_readme,
                     rulebook_context=rule_ctx,
                     grounded_literals=list(focused_ctx.grounded_literals),
                     extra_metadata={
                         "small_db_fast_path": True,
                         "schema_in_system": True,
+                        "rulebook_in_system": rulebook_in_sys,
                     },
                 )
             ]
@@ -1098,6 +1145,7 @@ class SchemaContextBuilder:
         variants: list[SchemaVariant] = []
         for key in case_keys:
             if key == "a":
+                schema_scope = "focused_schema"
                 cols = set(focused_schema)
                 prof = "minimal_profile"
                 in_sys = False
@@ -1105,6 +1153,7 @@ class SchemaContextBuilder:
                 rules = ""
                 lits: list[dict[str, Any]] = []
             elif key == "b":
+                schema_scope = "focused_schema"
                 cols = set(focused_schema)
                 prof = "maximal_profile"
                 in_sys = False
@@ -1112,6 +1161,7 @@ class SchemaContextBuilder:
                 rules = ""
                 lits = []
             elif key == "c":
+                schema_scope = "full_schema"
                 cols = set(full_schema)
                 prof = "minimal_profile"
                 in_sys = True
@@ -1119,6 +1169,7 @@ class SchemaContextBuilder:
                 rules = ""
                 lits = []
             elif key == "d":
+                schema_scope = "full_schema"
                 cols = set(full_schema)
                 prof = "maximal_profile"
                 in_sys = True
@@ -1126,6 +1177,7 @@ class SchemaContextBuilder:
                 rules = ""
                 lits = []
             else:  # key == "e"
+                schema_scope = "focused_schema"
                 cols = set(focused_schema)
                 prof = "maximal_profile"
                 in_sys = False
@@ -1133,6 +1185,20 @@ class SchemaContextBuilder:
                 rules = rule_ctx
                 lits = list(focused_ctx.grounded_literals)
 
+            profile_extras = (
+                ("top_5_values", "status_distinct_values")
+                if prof == "minimal_profile"
+                else ()
+            )
+            description = _describe_variant_components(
+                schema_scope=schema_scope,
+                profile_type=prof,
+                readme=sme,
+                rulebook=rules,
+                rulebook_scope="rulebook_top_k",
+                grounded_literals=lits,
+                profile_extras=profile_extras,
+            )
             messages, formatted_prompt = self.build_variant_messages(
                 question=question,
                 schema_cols=cols,
@@ -1144,6 +1210,7 @@ class SchemaContextBuilder:
                 rulebook_context=rules,
                 grounded_literals=lits,
                 schema_in_system=in_sys,
+                rulebook_in_system=False,
             )
             variants.append(
                 SchemaVariant(
@@ -1152,12 +1219,14 @@ class SchemaContextBuilder:
                     profile_type=prof,
                     messages=messages,
                     formatted_prompt=formatted_prompt,
+                    description=description,
                     sme_context=sme,
                     rulebook_context=rules,
                     grounded_literals=lits,
                     extra_metadata={
                         "small_db_fast_path": False,
                         "schema_in_system": in_sys,
+                        "rulebook_in_system": False,
                     },
                 )
             )
