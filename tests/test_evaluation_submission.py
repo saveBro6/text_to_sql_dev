@@ -190,3 +190,151 @@ class TestEvaluationAndFormatting:
 
         with pytest.raises(ValueError, match="not found"):
             eval_mod.evaluate_submission_dir(sub_dir=sub_dir, answers_path=answers_path)
+
+    def test_long_mode_evaluates_per_biz_id_with_full_frame(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        answers_path = tmp_path / "answers.jsonl"
+        questions_path = tmp_path / "questions.jsonl"
+        _write_jsonl(
+            answers_path,
+            [
+                {"id": "q1", "type": "number", "answer": 100, "alias": []},
+                {"id": "q2", "type": "number", "answer": 200, "alias": []},
+                {"id": "q3", "type": "date", "answer": "2025-05-01", "alias": []},
+                {"id": "q4", "type": "string", "answer": "Bia Tiger", "alias": []},
+                {"id": "q_unused", "type": "number", "answer": 1, "alias": []},
+            ],
+        )
+        _write_jsonl(
+            questions_path,
+            [
+                {"id": "q1", "business_id": "biz_10", "question": "Q1"},
+                {"id": "q2", "business_id": "biz_2", "question": "Q2"},
+                {"id": "q3", "business_id": "biz_2", "question": "Q3"},
+                {"id": "q4", "business_id": "biz_10", "question": "Q4"},
+                {"id": "q_unused", "business_id": "biz_99", "question": "Unused"},
+            ],
+        )
+
+        sub_dir = tmp_path / "sub_long"
+        logs_dir = sub_dir / "logs"
+        logs_dir.mkdir(parents=True)
+        _write_jsonl(
+            sub_dir / "submission.jsonl",
+            [
+                {"id": "q1", "type": "number", "answer": 100},
+                {"id": "q2", "type": "number", "answer": 999},
+                {"id": "q3", "type": "abstain"},
+                {"id": "q4", "type": "string", "answer": "Bia Tiger"},
+            ],
+        )
+
+        log_payloads = {
+            "q1": {"elapsed_seconds": 12.0, "sql_generation": {"retry_count": 0}},
+            "q2": {"elapsed_seconds": 25.0, "sql_generation": {"retry_count": 2}},
+            "q3": {"elapsed_seconds": 5.0, "sql_generation": {"retry_count": 1}},
+            "q4": {"elapsed_seconds": 8.0, "sql_generation": {"retry_count": 0}},
+        }
+        for qid, payload in log_payloads.items():
+            (logs_dir / f"{qid}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+        # Default (short) CLI mode omits per-biz_id breakdown
+        exit_code = eval_mod.main(["--sub-dir", str(sub_dir), "--answers", str(answers_path)])
+        assert exit_code == 0
+        short_out = capsys.readouterr().out
+        assert "Tổng số câu: 4" in short_out
+        assert "[biz_2]" not in short_out
+        assert "[biz_10]" not in short_out
+
+        # --long CLI mode includes overall + per-biz_id breakdown in natural order
+        exit_code = eval_mod.main(
+            ["--sub-dir", str(sub_dir), "--answers", str(answers_path), "--long"]
+        )
+        assert exit_code == 0
+        long_out = capsys.readouterr().out
+
+        assert "[biz_2]" in long_out
+        assert "[biz_10]" in long_out
+        assert "[biz_99]" not in long_out
+        assert long_out.index("[biz_2]") < long_out.index("[biz_10]")
+
+        # Verify full frame for biz_2 (1 wrong, 1 abstain, 30.0s, 3 retries)
+        biz_2_section = long_out.split("[biz_2]\n", 1)[1].split("\n\n[biz_10]", 1)[0]
+        assert "Tổng số câu: 2" in biz_2_section
+        assert "Đúng (+1): 0 (0.00%)" in biz_2_section
+        assert "Sai (-1): 1 (50.00%)" in biz_2_section
+        assert "Abstain (0): 1 (50.00%)" in biz_2_section
+        assert "Penalized Accuracy (PA): -0.5000 (-1 / 2)" in biz_2_section
+        assert "Thời gian chạy: 30.0s (~15.00s/câu theo batch)" in biz_2_section
+        assert "Tổng SQL retries: 3 lượt (trên 2/2 câu)" in biz_2_section
+        assert "Phân bố theo kiểu đáp án tham chiếu (ref_type):" in biz_2_section
+        assert "  number: 0 đúng / 1 sai (1 câu)" in biz_2_section
+        assert "  date: 0 đúng / 0 sai / 1 abstain (1 câu)" in biz_2_section
+
+        # Verify full frame for biz_10 (2 correct, 20.0s, 0 retries)
+        biz_10_section = long_out.split("[biz_10]\n", 1)[1]
+        assert "Tổng số câu: 2" in biz_10_section
+        assert "Đúng (+1): 2 (100.00%)" in biz_10_section
+        assert "Penalized Accuracy (PA): 1.0000 (+2 / 2)" in biz_10_section
+        assert "Thời gian chạy: 20.0s (~10.00s/câu theo batch)" in biz_10_section
+        assert "Tổng SQL retries: 0 lượt (trên 0/2 câu)" in biz_10_section
+
+    def test_long_mode_falls_back_to_logs_and_unknown_without_questions_file(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        answers_path = tmp_path / "answers.jsonl"
+        _write_jsonl(
+            answers_path,
+            [
+                {"id": "q1", "type": "number", "answer": 10, "alias": []},
+                {"id": "q2", "type": "number", "answer": 20, "alias": []},
+            ],
+        )
+        sub_dir = tmp_path / "sub_fallback"
+        logs_dir = sub_dir / "logs"
+        logs_dir.mkdir(parents=True)
+        _write_jsonl(
+            sub_dir / "submission.jsonl",
+            [
+                {"id": "q1", "type": "number", "answer": 10},
+                {"id": "q2", "type": "number", "answer": 20},
+            ],
+        )
+        (logs_dir / "q1.json").write_text(
+            json.dumps({"business_id": "biz_101", "elapsed_seconds": 4.0}),
+            encoding="utf-8",
+        )
+
+        report = eval_mod.evaluate_submission_dir(
+            sub_dir=sub_dir,
+            answers_path=answers_path,
+            include_by_biz=True,
+        )
+        assert list(report.by_biz.keys()) == ["biz_101", "unknown"]
+        assert report.by_biz["biz_101"].correct == 1
+        assert report.by_biz["unknown"].correct == 1
+        assert report.by_biz["unknown"].log_stats.logged_questions == 0
+
+        rendered = eval_mod.format_report(report, long=True)
+        assert "[biz_101]" in rendered
+        assert "[unknown]" in rendered
+        assert rendered.index("[biz_101]") < rendered.index("[unknown]")
+
+    def test_long_mode_explicit_missing_questions_raises(self, tmp_path: Path) -> None:
+        answers_path = tmp_path / "answers.jsonl"
+        _write_jsonl(answers_path, [{"id": "q1", "type": "number", "answer": 1, "alias": []}])
+        sub_dir = tmp_path / "sub_q"
+        sub_dir.mkdir()
+        _write_jsonl(sub_dir / "submission.jsonl", [{"id": "q1", "type": "number", "answer": 1}])
+
+        with pytest.raises(FileNotFoundError):
+            eval_mod.evaluate_submission_dir(
+                sub_dir=sub_dir,
+                answers_path=answers_path,
+                questions_path=tmp_path / "missing_questions.jsonl",
+                include_by_biz=True,
+            )

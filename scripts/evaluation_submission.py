@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +48,7 @@ class EvaluationReport:
     abstain: int = 0
     by_ref_type: dict[str, TypeStats] = field(default_factory=dict)
     log_stats: LogStats = field(default_factory=LogStats)
+    by_biz: dict[str, EvaluationReport] = field(default_factory=dict)
 
     @property
     def net_score(self) -> int:
@@ -363,25 +365,58 @@ def collect_log_stats(logs_dir: Path, question_ids: list[str]) -> LogStats:
     )
 
 
-def evaluate_submission_dir(
-    sub_dir: Path,
-    answers_path: Path = DEFAULT_ANSWERS_PATH,
+def _extract_biz_id(record: dict[str, Any] | None) -> str | None:
+    """Return a non-empty business_id/biz_id string from a record if present."""
+    if not isinstance(record, dict):
+        return None
+    for key in ("business_id", "biz_id"):
+        value = record.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _resolve_biz_id(
+    qid: str,
+    pred_record: dict[str, Any],
+    ref_record: dict[str, Any],
+    questions: dict[str, dict[str, Any]],
+    logs_dir: Path,
+) -> str:
+    """Resolve business_id for a question from questions.jsonl, records, or logs."""
+    for candidate in (questions.get(qid), pred_record, ref_record):
+        biz_id = _extract_biz_id(candidate)
+        if biz_id is not None:
+            return biz_id
+
+    log_path = logs_dir / f"{qid}.json"
+    if log_path.is_file():
+        with log_path.open("r", encoding="utf-8") as handle:
+            log_data = json.load(handle)
+        biz_id = _extract_biz_id(log_data)
+        if biz_id is not None:
+            return biz_id
+
+    return "unknown"
+
+
+def _biz_sort_key(biz_id: str) -> tuple[int, list[tuple[int, int | str]]]:
+    """Sort business IDs naturally (e.g. biz_2 before biz_10), placing 'unknown' last."""
+    is_unknown = 1 if biz_id == "unknown" else 0
+    parts: list[tuple[int, int | str]] = [
+        (0, int(token)) if token.isdigit() else (1, token.lower())
+        for token in re.split(r"(\d+)", biz_id)
+        if token
+    ]
+    return (is_unknown, parts)
+
+
+def _build_evaluation_report(
+    predictions: dict[str, dict[str, Any]],
+    references: dict[str, dict[str, Any]],
+    logs_dir: Path,
 ) -> EvaluationReport:
-    """Evaluate submission.jsonl and optional logs/ inside sub_dir."""
-    if not sub_dir.is_dir():
-        raise FileNotFoundError(f"Submission directory not found: {sub_dir}")
-
-    submission_path = sub_dir / "submission.jsonl"
-    predictions = load_jsonl_by_id(submission_path)
-    references = load_jsonl_by_id(answers_path)
-
-    missing_refs = [qid for qid in predictions if qid not in references]
-    if missing_refs:
-        sample = ", ".join(missing_refs[:5])
-        raise ValueError(
-            f"{len(missing_refs)} submission question ID(s) not found in {answers_path}: {sample}"
-        )
-
+    """Build an EvaluationReport for a subset (or full set) of predictions."""
     report = EvaluationReport()
     for qid, pred_record in predictions.items():
         ref_record = references[qid]
@@ -400,12 +435,64 @@ def evaluate_submission_dir(
             report.abstain += 1
             stats.abstain += 1
 
-    report.log_stats = collect_log_stats(sub_dir / "logs", list(predictions.keys()))
+    report.log_stats = collect_log_stats(logs_dir, list(predictions.keys()))
     return report
 
 
-def format_report(report: EvaluationReport) -> str:
-    """Format an EvaluationReport as minimal, plain-text lines without tables or icons."""
+def evaluate_submission_dir(
+    sub_dir: Path,
+    answers_path: Path = DEFAULT_ANSWERS_PATH,
+    questions_path: Path | None = None,
+    include_by_biz: bool = False,
+) -> EvaluationReport:
+    """Evaluate submission.jsonl and optional logs/ inside sub_dir."""
+    if not sub_dir.is_dir():
+        raise FileNotFoundError(f"Submission directory not found: {sub_dir}")
+
+    submission_path = sub_dir / "submission.jsonl"
+    predictions = load_jsonl_by_id(submission_path)
+    references = load_jsonl_by_id(answers_path)
+
+    missing_refs = [qid for qid in predictions if qid not in references]
+    if missing_refs:
+        sample = ", ".join(missing_refs[:5])
+        raise ValueError(
+            f"{len(missing_refs)} submission question ID(s) not found in {answers_path}: {sample}"
+        )
+
+    logs_dir = sub_dir / "logs"
+    report = _build_evaluation_report(predictions, references, logs_dir)
+
+    if include_by_biz and predictions:
+        questions: dict[str, dict[str, Any]] = {}
+        if questions_path is not None:
+            questions = load_jsonl_by_id(questions_path)
+        else:
+            default_questions = answers_path.parent / "questions.jsonl"
+            if default_questions.is_file():
+                questions = load_jsonl_by_id(default_questions)
+
+        grouped: dict[str, dict[str, dict[str, Any]]] = {}
+        for qid, pred_record in predictions.items():
+            biz_id = _resolve_biz_id(
+                qid=qid,
+                pred_record=pred_record,
+                ref_record=references[qid],
+                questions=questions,
+                logs_dir=logs_dir,
+            )
+            grouped.setdefault(biz_id, {})[qid] = pred_record
+
+        for biz_id in sorted(grouped, key=_biz_sort_key):
+            report.by_biz[biz_id] = _build_evaluation_report(
+                grouped[biz_id], references, logs_dir
+            )
+
+    return report
+
+
+def _format_single_report(report: EvaluationReport) -> str:
+    """Format a single EvaluationReport as minimal, plain-text lines without tables or icons."""
     total = report.total
     pct = (lambda n: (n / total * 100.0) if total > 0 else 0.0)
     net_str = f"{report.net_score:+d}" if report.net_score != 0 else "0"
@@ -454,6 +541,15 @@ def format_report(report: EvaluationReport) -> str:
     return "\n".join(lines)
 
 
+def format_report(report: EvaluationReport, long: bool = False) -> str:
+    """Format an EvaluationReport, optionally appending per-biz_id breakdowns."""
+    sections = [_format_single_report(report)]
+    if long and report.by_biz:
+        for biz_id, biz_report in report.by_biz.items():
+            sections.append(f"[{biz_id}]\n{_format_single_report(biz_report)}")
+    return "\n\n".join(sections)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the CLI argument parser for zaic-eval."""
     parser = argparse.ArgumentParser(
@@ -472,6 +568,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ANSWERS_PATH,
         help=f"Path to ground-truth answers.jsonl (default: {DEFAULT_ANSWERS_PATH}).",
     )
+    parser.add_argument(
+        "--questions",
+        type=Path,
+        default=None,
+        help="Optional path to questions.jsonl for resolving business_id (defaults to sibling of --answers).",
+    )
+    parser.add_argument(
+        "--long",
+        action="store_true",
+        help="Evaluate per business_id in submission.jsonl while keeping the full report structure.",
+    )
     return parser
 
 
@@ -479,8 +586,13 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for zaic-eval."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    report = evaluate_submission_dir(sub_dir=args.sub_dir, answers_path=args.answers)
-    print(format_report(report))
+    report = evaluate_submission_dir(
+        sub_dir=args.sub_dir,
+        answers_path=args.answers,
+        questions_path=args.questions,
+        include_by_biz=args.long,
+    )
+    print(format_report(report, long=args.long))
     return 0
 
 
