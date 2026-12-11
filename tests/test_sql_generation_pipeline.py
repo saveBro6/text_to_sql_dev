@@ -749,3 +749,47 @@ def test_cli_seed_override_propagates_to_pipeline_and_generator(tmp_path: Path) 
     )
     assert len(results) == 1
     assert [call["seed"] for call in engine.calls] == [1234, 1235]
+
+
+def test_cli_linear_backend_override_propagates_to_vllm_engine(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import sys
+    import types
+
+    from zaic_2026_datamate.profiling.profile_summarizer import create_engine
+    from zaic_2026_datamate.sql_generation.cli import build_parser
+
+    default_args = build_parser().parse_args([])
+    assert default_args.linear_backend is None
+
+    custom_args = build_parser().parse_args(["--linear-backend", "marlin"])
+    assert custom_args.linear_backend == "marlin"
+
+    split_dir = tmp_path / "split_lb"
+    (split_dir / "data" / "biz_001").mkdir(parents=True)
+    (split_dir / "questions.jsonl").write_text(
+        '{"id": "q1", "business_id": "biz_001", "question": "Test?", "as_of_date": "2026-01-01"}\n',
+        encoding="utf-8",
+    )
+    pipeline = SQLGenerationPipeline.from_split(
+        split_dir,
+        linear_backend=custom_args.linear_backend,
+    )
+    assert pipeline.linear_backend == "marlin"
+
+    captured_llm_kwargs: list[dict[str, Any]] = []
+
+    class FakeLLM:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_llm_kwargs.append(kwargs)
+
+    fake_vllm = types.SimpleNamespace(LLM=FakeLLM)
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+
+    create_engine(mode="sql_gen", linear_backend=None)
+    assert "linear_backend" not in captured_llm_kwargs[-1]
+
+    pipeline._ensure_llm_engine()
+    assert captured_llm_kwargs[-1]["linear_backend"] == "marlin"

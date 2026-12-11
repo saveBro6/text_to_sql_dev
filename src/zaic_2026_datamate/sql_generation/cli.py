@@ -87,6 +87,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional vLLM quantization scheme override (e.g. fp8, awq).",
     )
     parser.add_argument(
+        "--linear-backend",
+        type=str,
+        default=None,
+        help="Optional vLLM linear layer GEMM backend override (e.g. marlin).",
+    )
+    parser.add_argument(
         "--cache-dir",
         type=Path,
         default=None,
@@ -131,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         model=args.model,
         gpu_memory_utilization=args.gpu_memory_utilization,
         quantize=args.quantize,
+        linear_backend=args.linear_backend,
         use_structured_grammar=args.use_structured_grammar,
         seed=args.seed,
     )

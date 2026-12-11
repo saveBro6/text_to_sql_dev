@@ -248,6 +248,7 @@ class VLLMEngine:
         reasoning_config: Any | None = None,
         reasoning_parser: str | None = None,
         language_model_only: bool = True,
+        linear_backend: str | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize vLLM engine with mode-isolated context length and reasoning settings.
@@ -312,6 +313,7 @@ class VLLMEngine:
         self.tensor_parallel_size = tensor_parallel_size
         self.quantization = quantization
         self.language_model_only = language_model_only
+        self.linear_backend = linear_backend
 
         resolved_reasoning_parser = reasoning_parser
         if validated_mode == "sql_gen" and resolved_reasoning_parser is None:
@@ -356,6 +358,8 @@ class VLLMEngine:
             llm_kwargs["reasoning_config"] = resolved_reasoning_config
         if resolved_reasoning_parser:
             llm_kwargs["reasoning_parser"] = resolved_reasoning_parser
+        if linear_backend is not None:
+            llm_kwargs["linear_backend"] = linear_backend
 
         self.llm = LLM(**llm_kwargs)
 
@@ -512,6 +516,7 @@ def create_engine(
     quantization: str | None = None,
     reasoning_config: Any | None = None,
     reasoning_parser: str | None = None,
+    linear_backend: str | None = None,
     **kwargs: Any,
 ) -> VLLMEngine:
     """Create a mode-configured VLLMEngine for local or production environments.
@@ -553,6 +558,7 @@ def create_engine(
         quantization=resolved_quantization,
         reasoning_config=reasoning_config,
         reasoning_parser=reasoning_parser,
+        linear_backend=linear_backend,
         **kwargs,
     )
 

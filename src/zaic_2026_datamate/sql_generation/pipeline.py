@@ -128,6 +128,7 @@ class SQLGenerationPipeline:
         model: str | None = None,
         gpu_memory_utilization: float | None = None,
         quantize: str | None = None,
+        linear_backend: str | None = None,
         use_structured_grammar: bool = True,
         seed: int = DEFAULT_SEED,
     ) -> None:
@@ -160,6 +161,7 @@ class SQLGenerationPipeline:
         self.model = model
         self.gpu_memory_utilization = gpu_memory_utilization
         self.quantize = quantize
+        self.linear_backend = linear_backend
         self.use_structured_grammar = bool(use_structured_grammar)
         self.seed = int(seed)
         self.formatter = ResultFormatter()
@@ -183,6 +185,7 @@ class SQLGenerationPipeline:
         model: str | None = None,
         gpu_memory_utilization: float | None = None,
         quantize: str | None = None,
+        linear_backend: str | None = None,
         use_structured_grammar: bool = True,
         seed: int = DEFAULT_SEED,
     ) -> SQLGenerationPipeline:
@@ -240,6 +243,7 @@ class SQLGenerationPipeline:
             model=model,
             gpu_memory_utilization=gpu_memory_utilization,
             quantize=quantize,
+            linear_backend=linear_backend,
             use_structured_grammar=use_structured_grammar,
             seed=seed,
         )
@@ -348,6 +352,7 @@ class SQLGenerationPipeline:
                 model=self.model,
                 gpu_memory_utilization=self.gpu_memory_utilization,
                 quantize=self.quantize,
+                linear_backend=self.linear_backend,
             )
         return self.llm_engine
 
