@@ -8,7 +8,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from zaic_2026_datamate.constants import DEFAULT_SQL_MAX_RETRIES
+from zaic_2026_datamate.constants import DEFAULT_SEED, DEFAULT_SQL_MAX_RETRIES
 from zaic_2026_datamate.sql_generation.pipeline import SQLGenerationPipeline
 
 
@@ -105,6 +105,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Enable static structural EBNF grammar (TYPE + sql fence) for SQL generation (default: enabled).",
     )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help=f"Deterministic seed for LLM decoding (default: {DEFAULT_SEED}).",
+    )
     return parser
 
 
@@ -126,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         gpu_memory_utilization=args.gpu_memory_utilization,
         quantize=args.quantize,
         use_structured_grammar=args.use_structured_grammar,
+        seed=args.seed,
     )
 
     submissions = pipeline.run(

@@ -702,3 +702,50 @@ def test_subset_split_inherits_parent_data_rulebook_calendar_and_cache_and_cli_q
     )
     assert pipeline_ab.use_structured_grammar is False
     assert args.limit == 10
+
+
+def test_cli_seed_override_propagates_to_pipeline_and_generator(tmp_path: Path) -> None:
+    from zaic_2026_datamate.constants import DEFAULT_SEED
+    from zaic_2026_datamate.sql_generation.cli import build_parser
+
+    default_args = build_parser().parse_args([])
+    assert default_args.seed == DEFAULT_SEED
+
+    custom_args = build_parser().parse_args(["--seed", "1234"])
+    assert custom_args.seed == 1234
+
+    split_dir = tmp_path / "split_seed"
+    (split_dir / "data" / "biz_001").mkdir(parents=True)
+    (split_dir / "questions.jsonl").write_text(
+        '{"id": "q1", "business_id": "biz_001", "question": "Test?", "as_of_date": "2026-01-01"}\n',
+        encoding="utf-8",
+    )
+    pipeline = SQLGenerationPipeline.from_split(split_dir, seed=custom_args.seed)
+    assert pipeline.seed == 1234
+
+    db_path = _build_test_db(tmp_path / "test.db")
+    engine = ScriptedLLMEngine([
+        ['TYPE: number\n```sql\nSELECT BAD_COL FROM "Sales";\n```'],
+        ['TYPE: number\n```sql\nSELECT SUM("revenue") FROM "Sales";\n```'],
+    ])
+    generator = SQLGenerator(llm_engine=engine, max_retries=1, seed=1234)
+    results = generator.generate_batch(
+        questions=[
+            QuestionItem(
+                id="q1",
+                business_id="biz_001",
+                question="Tổng doanh thu?",
+                as_of_date="2026-03-31",
+            )
+        ],
+        linking_results=[
+            SchemaLinkingResult(
+                final_linked_schema={'"Sales"."revenue"'},
+                canonical_schema={"Sales.revenue"},
+            )
+        ],
+        processed_metadata=_sample_meta(),
+        db_path=db_path,
+    )
+    assert len(results) == 1
+    assert [call["seed"] for call in engine.calls] == [1234, 1235]

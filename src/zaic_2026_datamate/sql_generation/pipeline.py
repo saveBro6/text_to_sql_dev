@@ -18,6 +18,7 @@ from zaic_2026_datamate.constants import (
     DEFAULT_LOGS_DIR,
     DEFAULT_PROD_EMBED_GPU_UTIL,
     DEFAULT_PROFILE_CACHE_DIR,
+    DEFAULT_SEED,
     DEFAULT_SQL_MAX_RETRIES,
     DEFAULT_SQL_MAX_ROWS,
     DEFAULT_SQL_TIMEOUT_SECONDS,
@@ -128,6 +129,7 @@ class SQLGenerationPipeline:
         gpu_memory_utilization: float | None = None,
         quantize: str | None = None,
         use_structured_grammar: bool = True,
+        seed: int = DEFAULT_SEED,
     ) -> None:
         self.data_dir = Path(data_dir).resolve()
         self.rulebook_path = Path(rulebook_path).resolve() if rulebook_path else None
@@ -159,6 +161,7 @@ class SQLGenerationPipeline:
         self.gpu_memory_utilization = gpu_memory_utilization
         self.quantize = quantize
         self.use_structured_grammar = bool(use_structured_grammar)
+        self.seed = int(seed)
         self.formatter = ResultFormatter()
 
     @classmethod
@@ -181,6 +184,7 @@ class SQLGenerationPipeline:
         gpu_memory_utilization: float | None = None,
         quantize: str | None = None,
         use_structured_grammar: bool = True,
+        seed: int = DEFAULT_SEED,
     ) -> SQLGenerationPipeline:
         """Create a pipeline configured from a dataset split name or directory path."""
         paths = resolve_split_paths(
@@ -237,6 +241,7 @@ class SQLGenerationPipeline:
             gpu_memory_utilization=gpu_memory_utilization,
             quantize=quantize,
             use_structured_grammar=use_structured_grammar,
+            seed=seed,
         )
 
     def load_questions(
@@ -439,6 +444,7 @@ class SQLGenerationPipeline:
             llm_engine=llm_engine,
             context_builder=SchemaContextBuilder(),
             max_retries=self.linking_max_retries,
+            seed=self.seed,
         )
         sql_generator = SQLGenerator(
             llm_engine=llm_engine,
@@ -447,6 +453,7 @@ class SQLGenerationPipeline:
             max_rows=self.max_rows,
             abstain_on_zero_scalar=self.abstain_on_zero_scalar,
             use_structured_grammar=self.use_structured_grammar,
+            seed=self.seed,
         )
 
         all_submissions: list[QuestionSubmission] = []

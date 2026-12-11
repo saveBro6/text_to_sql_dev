@@ -67,6 +67,7 @@ class SQLGenerator:
         max_rows: int = DEFAULT_SQL_MAX_ROWS,
         abstain_on_zero_scalar: bool = True,
         use_structured_grammar: bool = True,
+        seed: int = DEFAULT_SEED,
     ) -> None:
         self.llm_engine = llm_engine
         self.validator = validator or SQLValidator()
@@ -77,6 +78,7 @@ class SQLGenerator:
         self.max_rows = int(max_rows)
         self.abstain_on_zero_scalar = bool(abstain_on_zero_scalar)
         self.use_structured_grammar = bool(use_structured_grammar)
+        self.seed = int(seed)
 
     def _call_llm_batch(
         self,
@@ -105,7 +107,7 @@ class SQLGenerator:
             min_p=DEFAULT_SQL_MIN_P,
             presence_penalty=DEFAULT_SQL_PRESENCE_PENALTY,
             repetition_penalty=DEFAULT_SQL_REPETITION_PENALTY,
-            seed=DEFAULT_SEED + wave,
+            seed=self.seed + wave,
             stop=list(DEFAULT_SQL_STOP_TOKENS),
             **extra_kwargs,
         )
