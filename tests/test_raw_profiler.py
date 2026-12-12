@@ -805,3 +805,105 @@ def test_clean_drops_blank_and_unlabeled_subtotal_rows(tmp_path: Path) -> None:
     assert second["blank_rows_removed"] == 0
 
 
+def test_clean_collapses_internal_whitespace_and_canonicalizes_case_variants(
+    tmp_path: Path,
+) -> None:
+    """Verify internal whitespace collapse, frequency-based case canonicalization, and first-appearance tie-breaking."""
+    df = pl.DataFrame(
+        {
+            "row_id": [1, 2, 3, 4, 5, 6, 7, 8],
+            "ten_hang": [
+                "SALONPAS CAO DÁN HỘP 24 GÓI",
+                "Salonpas  cao dán hộp 24 gói",
+                "Salonpas cao dán hộp 24 gói",
+                "Salonpas Cao Dán Hộp 24 Gói",
+                "Salonpas\tcao  dán\nhộp 24 gói",
+                None,
+                "mã hàng",
+                "má hàng",
+            ],
+            "nhom_tie": [
+                "Nhóm B",
+                "NHÓM B",
+                None,
+                "NHÓM B",
+                "Nhóm B",
+                "nhóm b",
+                "Khác",
+                "KHÁC",
+            ],
+            "payload_json": [
+                '{"name": "A  B"}',
+                '{"name": "a  b"}',
+                '{"name": "A  B"}',
+                '{"name": "A  B"}',
+                '{"name": "A  B"}',
+                '{"name": "A  B"}',
+                '{"name": "C  D"}',
+                '{"name": "c  d"}',
+            ],
+        }
+    )
+    db_path = _make_db(
+        tmp_path,
+        "text_canonicalization",
+        {"items": df},
+        create_views=False,
+    )
+
+    report = clean_database(db_path)
+    cols = report["tables"]["items"]["columns"]
+    assert cols["ten_hang"]["modified"] is True
+    assert cols["nhom_tie"]["modified"] is True
+    assert cols["payload_json"]["modified"] is False
+
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            'SELECT "ten_hang", "nhom_tie", "payload_json" FROM "items"'
+        ).fetchall()
+    finally:
+        conn.close()
+
+    # ten_hang: after collapsing whitespace, "Salonpas cao dán hộp 24 gói" has freq 3 vs 1, 1
+    assert [r[0] for r in rows] == [
+        "Salonpas cao dán hộp 24 gói",
+        "Salonpas cao dán hộp 24 gói",
+        "Salonpas cao dán hộp 24 gói",
+        "Salonpas cao dán hộp 24 gói",
+        "Salonpas cao dán hộp 24 gói",
+        None,
+        "mã hàng",
+        "má hàng",
+    ]
+    # nhom_tie: "Nhóm B" (freq 2, first idx 0) beats "NHÓM B" (freq 2, first idx 1);
+    # "Khác" (freq 1, first idx 6) beats "KHÁC" (freq 1, first idx 7)
+    assert [r[1] for r in rows] == [
+        "Nhóm B",
+        "Nhóm B",
+        None,
+        "Nhóm B",
+        "Nhóm B",
+        "Nhóm B",
+        "Khác",
+        "Khác",
+    ]
+    # payload_json: protected by JSON guard (whitespace and casing untouched)
+    assert [r[2] for r in rows] == [
+        '{"name": "A  B"}',
+        '{"name": "a  b"}',
+        '{"name": "A  B"}',
+        '{"name": "A  B"}',
+        '{"name": "A  B"}',
+        '{"name": "A  B"}',
+        '{"name": "C  D"}',
+        '{"name": "c  d"}',
+    ]
+
+    # Second pass must be strictly idempotent
+    second = clean_database(db_path)
+    assert second["tables_rebuilt"] == 0
+    assert second["columns_cleaned"] == 0
+
+
+

@@ -3,7 +3,9 @@
 Cleans dirty Vietnamese SMB tabular values directly inside ingested SQLite databases:
 - Multi-format dates and datetimes -> ISO-8601 TEXT (YYYY-MM-DD / YYYY-MM-DD HH:MM:SS)
 - Multi-format VND currencies and formatted numbers -> INTEGER or REAL with updated SQLite affinity
-- Plain TEXT columns -> Unicode NFC normalized, trimmed, empty strings converted to NULL
+- Plain TEXT columns -> Unicode NFC normalized, trimmed, internal whitespace collapsed,
+  case-only variants canonicalized by frequency (first-appearance tie-breaker),
+  empty strings converted to NULL
 
 Guarantees atomic table rebuilds with unified VIEW preservation, strict parse-ratio gates,
 value-based identifier protection, and full idempotency.
@@ -130,6 +132,49 @@ class DatabaseCleanReport(TypedDict):
     blank_rows_removed: int
     forward_filled_cells: int
     tables: dict[str, TableCleanReport]
+
+
+def _canonicalize_text_series(series: pl.Series) -> pl.Series:
+    """Collapse internal whitespace and canonicalize case-only variants in a TEXT series.
+
+    Replaces runs of internal whitespace with a single space, then groups non-null
+    values by Unicode lowercase. When a group has multiple surface forms, all rows
+    in that group are mapped to the highest-frequency variant, breaking ties by
+    first appearance order in the column.
+    """
+    collapsed = (
+        pl.DataFrame({"s": series})
+        .select(pl.col("s").str.replace_all(r"\s+", " ").alias("s"))["s"]
+    )
+    if collapsed.len() - collapsed.null_count() <= 1:
+        return collapsed
+
+    df = pl.DataFrame({"s": collapsed}).with_row_index("_idx")
+    stats = (
+        df.filter(pl.col("s").is_not_null())
+        .with_columns(pl.col("s").str.to_lowercase().alias("_lower"))
+        .group_by(["_lower", "s"])
+        .agg(
+            pl.len().alias("_cnt"),
+            pl.col("_idx").min().alias("_first_idx"),
+        )
+    )
+
+    if stats.height == stats["_lower"].n_unique():
+        return collapsed
+
+    canonical_map = (
+        stats.sort(["_lower", "_cnt", "_first_idx"], descending=[False, True, False])
+        .group_by("_lower", maintain_order=False)
+        .first()
+        .select(["_lower", pl.col("s").alias("_canon")])
+    )
+
+    return (
+        df.with_columns(pl.col("s").str.to_lowercase().alias("_lower"))
+        .join(canonical_map, on="_lower", how="left", maintain_order="left")
+        .select(pl.coalesce([pl.col("_canon"), pl.col("s")]).alias("s"))["s"]
+    )
 
 
 def extract_name_tokens(col_name: str) -> set[str]:
@@ -1289,8 +1334,10 @@ class DatabaseCleaner:
         if num_res is not None:
             return num_res
 
-        # 3. Regular TEXT column (keep NFC + trim + blank-to-NULL normalization)
-        return normalized, {
+        # 3. Regular TEXT column (NFC + trim + collapse whitespace + case canonicalization)
+        canonical = _canonicalize_text_series(normalized)
+        text_changed = not raw_str.equals(canonical, null_equal=True)
+        return canonical, {
             "col_name": col_name,
             "original_sqlite_type": orig_sqlite_type,
             "new_sqlite_type": "TEXT",
