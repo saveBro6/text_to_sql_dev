@@ -351,8 +351,6 @@ def test_orchestrator_end_to_end_column_only_indexing(tmp_path: Path) -> None:
         # Verify FAISS contains ONLY column documents (zero rulebook, zero readme)
         doc_types = {doc["type"] for doc in res["vector_indexer"].doc_map}
         assert doc_types == {"column"}
-        assert orch.search_rules("doanh thu thuần") == []
-        assert orch.search_readme("mô tả nghiệp vụ") == []
 
         # Column semantic search works
         col_hits = orch.search_columns("product_name Cà phê sữa đá", top_k=3)
@@ -379,29 +377,6 @@ def test_orchestrator_end_to_end_column_only_indexing(tmp_path: Path) -> None:
     # Exiting context manager closes underlying HybridValueIndexer SQLite connection
     with pytest.raises(RuntimeError, match="closed"):
         res["value_indexer"].query_matches("Cà phê sữa đá")
-
-
-def test_orchestrator_opt_in_rulebook_and_readme_indexing(tmp_path: Path) -> None:
-    """Verify rulebook and README chunking/embedding still works when explicitly opted in."""
-    env = _create_synthetic_split(tmp_path)
-    engine = _StubSummarizeEngine()
-    embedder = _StubEmbedder()
-
-    with ProfilingOrchestrator(
-        business_dir=env["biz_dirs"]["shop_001"],
-        llm_engine=engine,
-        rulebook_path=env["rulebook_path"],
-        embedder=embedder,
-        cache_dir=tmp_path / "cache_with_docs",
-        calendar_path=env["calendar_path"],
-        index_rulebook=True,
-        index_readme=True,
-    ) as orch:
-        res = orch.run_pipeline()
-        doc_types = {doc["type"] for doc in res["vector_indexer"].doc_map}
-        assert doc_types == {"column", "rulebook", "readme"}
-        assert len(orch.search_rules("doanh thu thuần", top_k=2)) > 0
-        assert len(orch.search_readme("đơn bán hàng", top_k=2)) > 0
 
 
 def test_orchestrator_disk_cache_hit_and_manifest_invalidation(
@@ -448,15 +423,15 @@ def test_orchestrator_disk_cache_hit_and_manifest_invalidation(
         assert res2["value_indexer"].indexed_count == res1["value_indexer"].indexed_count
         assert len(res2["vector_indexer"].doc_map) == len(res1["vector_indexer"].doc_map)
 
-    # Config mismatch (index_rulebook changed) invalidates cache
+    # Config mismatch (vector_model_path changed) invalidates cache
     with ProfilingOrchestrator(
         business_dir=env["biz_dirs"]["shop_001"],
         llm_engine=None,
         rulebook_path=env["rulebook_path"],
         embedder=embedder,
+        vector_model_path="different/embed-model",
         cache_dir=cache_dir,
         calendar_path=env["calendar_path"],
-        index_rulebook=True,
     ) as orch_mismatch:
         assert orch_mismatch.has_valid_cache() is False
         with pytest.raises(ValueError, match="llm_engine is required"):

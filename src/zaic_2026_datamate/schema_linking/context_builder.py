@@ -1,13 +1,13 @@
 """Context construction and prompt assembly for Task-Aligned Schema Linking.
 
 Builds compact SQLite DDL prompts with prefix-cache-friendly message ordering:
-  - Static per-business instructions, data-instruction separation directive,
-    filtered README business conventions, and (for full-schema variants) full
-    SQLite DDL are placed in the ``system`` message so vLLM Automatic Prefix
-    Caching achieves 100% cache hits across all questions for a business.
-  - Per-question focused DDL, grounded DB value matches, relevant rulebook
-    sections, as-of date, question text, and retry correction guidance are
-    placed in the ``user`` message.
+  - Static split-level rulebook, per-business instructions, data-instruction
+    separation directive, filtered README business conventions, and (for
+    full-schema variants) full SQLite DDL are placed in the ``system`` message
+    so vLLM Automatic Prefix Caching achieves high cache hits across all
+    questions for a business.
+  - Per-question focused DDL, grounded DB value matches, as-of date, question
+    text, and retry correction guidance are placed in the ``user`` message.
 """
 
 from __future__ import annotations
@@ -23,9 +23,6 @@ from zaic_2026_datamate.constants import (
     DEFAULT_LINKING_MAX_GROUNDED_LITERALS,
     DEFAULT_LINKING_QUOTED_THRESHOLD,
     DEFAULT_LINKING_README_MAX_CHARS,
-    DEFAULT_LINKING_RULEBOOK_MAX_CHARS,
-    DEFAULT_LINKING_TOP_K_README,
-    DEFAULT_LINKING_TOP_K_RULES,
     DEFAULT_LINKING_TOP_K_VALUE,
     DEFAULT_LINKING_TOP_K_VECTOR,
     DEFAULT_LINKING_UNQUOTED_MIN_LEN_RATIO,
@@ -106,7 +103,6 @@ def _describe_variant_components(
     profile_type: str,
     readme: str,
     rulebook: str,
-    rulebook_scope: str,
     grounded_literals: list[dict[str, Any]],
     profile_extras: tuple[str, ...] = (),
 ) -> str:
@@ -116,7 +112,7 @@ def _describe_variant_components(
     if readme and readme.strip():
         parts.append("readme")
     if rulebook and rulebook.strip():
-        parts.append(rulebook_scope)
+        parts.append("full_rulebook")
     if _format_grounded_values_block(grounded_literals):
         parts.append("grounded_values")
     return ", ".join(parts)
@@ -317,113 +313,6 @@ def extract_readme_business_notes(
     return _truncate_text(joined, max_chars)
 
 
-def _tokenize_terms(text: str) -> list[str]:
-    """Normalize text into lowercase alphanumeric tokens of length >= 2."""
-    norm = normalize_text(text)
-    if not norm:
-        return []
-    return [tok for tok in norm.split() if len(tok) >= 2]
-
-
-def _make_bigrams(tokens: list[str]) -> set[tuple[str, str]]:
-    """Build contiguous token bigrams from a token list."""
-    if len(tokens) < 2:
-        return set()
-    return {(tokens[i], tokens[i + 1]) for i in range(len(tokens) - 1)}
-
-
-def select_relevant_rulebook_sections(
-    question: str,
-    rulebook_text: str,
-    top_k: int = DEFAULT_LINKING_TOP_K_RULES,
-    max_chars: int = DEFAULT_LINKING_RULEBOOK_MAX_CHARS,
-) -> str:
-    """Select top-k rulebook Markdown sections via smoothed corpus-IDF lexical scoring.
-
-    Used as a zero-embedding fallback when ``SemanticVectorIndexer`` indexes columns only
-    (``index_rulebook=False``). Automatically down-weights ubiquitous terms across sections
-    via smoothed IDF without any hardcoded stopword list, falling back to the leading
-    section when no section overlaps.
-    """
-    if not rulebook_text or not rulebook_text.strip() or top_k <= 0 or max_chars <= 0:
-        return ""
-
-    preamble, md_sections = _split_markdown_sections(rulebook_text, include_h3=True)
-    sections: list[tuple[str, str]] = []
-    if preamble:
-        sections.append(("", preamble))
-    sections.extend(md_sections)
-    if not sections:
-        return ""
-
-    q_tokens = _tokenize_terms(question)
-    q_unigrams = set(q_tokens)
-    q_bigrams = _make_bigrams(q_tokens)
-
-    tokenized_sections: list[tuple[list[str], list[str], str]] = []
-    doc_freq: dict[str, int] = {}
-    for heading, body in sections:
-        h_tokens = _tokenize_terms(heading)
-        b_tokens = _tokenize_terms(body)
-        tokenized_sections.append((h_tokens, b_tokens, body))
-        for tok in set(h_tokens) | set(b_tokens):
-            doc_freq[tok] = doc_freq.get(tok, 0) + 1
-
-    n_sections = len(tokenized_sections)
-
-    def _idf(token: str) -> float:
-        df = doc_freq.get(token, 0)
-        return math.log((n_sections + 1.0) / (df + 0.5)) + 0.1
-
-    scored: list[tuple[float, int, str]] = []
-    for idx, (h_tokens, b_tokens, body) in enumerate(tokenized_sections):
-        if not q_unigrams:
-            scored.append((0.0, idx, body))
-            continue
-
-        h_uni = set(h_tokens)
-        b_uni = set(b_tokens)
-        h_bi = _make_bigrams(h_tokens)
-        b_bi = _make_bigrams(b_tokens)
-
-        raw_score = (
-            2.0 * sum(_idf(t) for t in (q_unigrams & h_uni))
-            + 1.5 * sum(_idf(a) + _idf(b) for a, b in (q_bigrams & h_bi))
-            + 1.0 * sum(_idf(t) for t in (q_unigrams & b_uni))
-            + 1.5 * sum(_idf(a) + _idf(b) for a, b in (q_bigrams & b_bi))
-        )
-        length_norm = 1.0 + 0.15 * math.log1p(max(len(b_tokens), 1))
-        final_score = raw_score / length_norm if raw_score > 0.0 else 0.0
-        scored.append((final_score, idx, body))
-
-    positive = [item for item in scored if item[0] > 0.0]
-    if positive:
-        positive.sort(key=lambda item: (-item[0], item[1]))
-        chosen = [body for _, _, body in positive[:top_k]]
-    else:
-        chosen = [sections[0][1]]
-
-    assembled: list[str] = []
-    remaining = max_chars
-    for sec in chosen:
-        if remaining <= 0:
-            break
-        sep_len = 2 if assembled else 0
-        if len(sec) + sep_len <= remaining:
-            assembled.append(sec)
-            remaining -= len(sec) + sep_len
-        elif not assembled:
-            assembled.append(_truncate_text(sec, remaining))
-            break
-        else:
-            avail = remaining - sep_len
-            if avail >= 120:
-                assembled.append(_truncate_text(sec, avail))
-            break
-
-    return "\n\n".join(assembled).strip()
-
-
 def _get_suppressed_source_tables(
     processed_metadata: dict[str, Any] | None,
     raw_profile: dict[str, Any] | None,
@@ -582,8 +471,6 @@ class SchemaContextBuilder:
         self,
         top_k_vector: int = DEFAULT_LINKING_TOP_K_VECTOR,
         top_k_value: int = DEFAULT_LINKING_TOP_K_VALUE,
-        top_k_rules: int = DEFAULT_LINKING_TOP_K_RULES,
-        top_k_readme: int = DEFAULT_LINKING_TOP_K_README,
         value_threshold: float = DEFAULT_LINKING_VALUE_THRESHOLD,
         quoted_threshold: float = DEFAULT_LINKING_QUOTED_THRESHOLD,
         unquoted_min_value_len: int = DEFAULT_LINKING_UNQUOTED_MIN_VALUE_LEN,
@@ -595,8 +482,6 @@ class SchemaContextBuilder:
         """Initialize SchemaContextBuilder with retrieval and fast-path settings."""
         self.top_k_vector = int(top_k_vector)
         self.top_k_value = int(top_k_value)
-        self.top_k_rules = int(top_k_rules)
-        self.top_k_readme = int(top_k_readme)
         self.value_threshold = float(value_threshold)
         self.quoted_threshold = float(quoted_threshold)
         self.unquoted_min_value_len = int(unquoted_min_value_len)
@@ -880,7 +765,6 @@ class SchemaContextBuilder:
         grounded_literals: list[dict[str, Any]] | None = None,
         reprompt_warning: str = "",
         schema_in_system: bool = False,
-        rulebook_in_system: bool = False,
     ) -> tuple[list[dict[str, str]], str]:
         """Build prefix-cache-friendly [system, user] messages and concatenated prompt string."""
         ddl_text = format_schema_ddl(
@@ -895,7 +779,7 @@ class SchemaContextBuilder:
             SCHEMA_LINKING_SYSTEM_PROMPT,
             DATA_INSTRUCTION_SEPARATION_DIRECTIVE,
         ]
-        if rulebook_in_system and rulebook_context and rulebook_context.strip():
+        if rulebook_context and rulebook_context.strip():
             system_parts.append(
                 f"Quy tắc nghiệp vụ (Rulebook):\n{rulebook_context.strip()}"
             )
@@ -917,11 +801,6 @@ class SchemaContextBuilder:
         if grounded_block:
             user_parts.append(f"Giá trị khớp trong CSDL:\n{grounded_block}")
 
-        if not rulebook_in_system and rulebook_context and rulebook_context.strip():
-            user_parts.append(
-                f"Quy tắc nghiệp vụ liên quan:\n{rulebook_context.strip()}"
-            )
-
         if as_of_date is not None and str(as_of_date).strip():
             user_parts.append(f"Ngày tham chiếu (as_of_date): {str(as_of_date).strip()}")
 
@@ -939,79 +818,6 @@ class SchemaContextBuilder:
         ]
         formatted_prompt = f"{system_content}\n\n{user_content}"
         return messages, formatted_prompt
-
-    @staticmethod
-    def _vector_index_has_doc_type(vector_indexer: Any, doc_type: str) -> bool:
-        """Return True unless vector_indexer exposes doc_map without any doc of doc_type."""
-        if vector_indexer is None:
-            return False
-        doc_map = getattr(vector_indexer, "doc_map", None)
-        if isinstance(doc_map, list):
-            return any(
-                isinstance(doc, dict) and doc.get("type") == doc_type
-                for doc in doc_map
-            )
-        return True
-
-    def _retrieve_rulebook_context(
-        self,
-        question: str,
-        vector_indexer: Any,
-        rulebook_text: str,
-    ) -> str:
-        """Retrieve relevant rulebook clauses via FAISS when indexed, else lexical fallback."""
-        if (
-            vector_indexer is not None
-            and hasattr(vector_indexer, "search_rules")
-            and self._vector_index_has_doc_type(vector_indexer, "rulebook")
-        ):
-            rule_hits = vector_indexer.search_rules(question, top_k=self.top_k_rules)
-            chunks = [
-                str(hit.get("content", "")).strip()
-                for hit in rule_hits
-                if hit.get("content")
-            ]
-            if chunks:
-                return _truncate_text(
-                    "\n\n".join(chunks),
-                    DEFAULT_LINKING_RULEBOOK_MAX_CHARS,
-                )
-
-        if rulebook_text and rulebook_text.strip():
-            return select_relevant_rulebook_sections(
-                question=question,
-                rulebook_text=rulebook_text,
-                top_k=self.top_k_rules,
-                max_chars=DEFAULT_LINKING_RULEBOOK_MAX_CHARS,
-            )
-        return ""
-
-    def _retrieve_readme_context(
-        self,
-        question: str,
-        vector_indexer: Any,
-        readme_notes: str,
-    ) -> str:
-        """Return filtered README notes, falling back to indexed README chunks when empty."""
-        if readme_notes:
-            return readme_notes
-        if (
-            vector_indexer is not None
-            and hasattr(vector_indexer, "search_readme")
-            and self._vector_index_has_doc_type(vector_indexer, "readme")
-        ):
-            readme_hits = vector_indexer.search_readme(question, top_k=self.top_k_readme)
-            chunks = [
-                str(hit.get("content", "")).strip()
-                for hit in readme_hits
-                if hit.get("content")
-            ]
-            if chunks:
-                return _truncate_text(
-                    "\n\n".join(chunks),
-                    DEFAULT_LINKING_README_MAX_CHARS,
-                )
-        return ""
 
     def build_variants(
         self,
@@ -1039,6 +845,7 @@ class SchemaContextBuilder:
             raw_profile=raw_profile,
         )
         readme_notes = extract_readme_business_notes(business_readme)
+        full_rulebook = (rulebook_text or "").strip()
 
         fast_path_on = (
             self.enable_small_db_fast_path
@@ -1050,11 +857,6 @@ class SchemaContextBuilder:
             and 0 < len(full_schema) <= self.small_db_max_cols
             and set(case_keys) == {"c", "e"}
         ):
-            fast_readme = self._retrieve_readme_context(
-                question=question,
-                vector_indexer=vector_indexer,
-                readme_notes=readme_notes,
-            )
             focused_ctx = self.retrieve_focused_context(
                 question=question,
                 value_indexer=value_indexer,
@@ -1062,19 +864,7 @@ class SchemaContextBuilder:
                 processed_metadata=processed_metadata,
                 raw_profile=raw_profile,
             )
-            full_rulebook = (rulebook_text or "").strip()
-            if full_rulebook:
-                rule_ctx = full_rulebook
-                rulebook_in_sys = True
-                rulebook_scope = "full_rulebook"
-            else:
-                rule_ctx = self._retrieve_rulebook_context(
-                    question=question,
-                    vector_indexer=vector_indexer,
-                    rulebook_text="",
-                )
-                rulebook_in_sys = False
-                rulebook_scope = "rulebook_top_k"
+            rulebook_in_sys = bool(full_rulebook)
             messages, formatted_prompt = self.build_variant_messages(
                 question=question,
                 schema_cols=full_schema,
@@ -1082,18 +872,16 @@ class SchemaContextBuilder:
                 processed_metadata=processed_metadata,
                 raw_profile=raw_profile,
                 as_of_date=as_of_date,
-                readme_notes=fast_readme,
-                rulebook_context=rule_ctx,
+                readme_notes=readme_notes,
+                rulebook_context=full_rulebook,
                 grounded_literals=focused_ctx.grounded_literals,
                 schema_in_system=True,
-                rulebook_in_system=rulebook_in_sys,
             )
             description = _describe_variant_components(
                 schema_scope="full_schema",
                 profile_type="maximal_profile",
-                readme=fast_readme,
-                rulebook=rule_ctx,
-                rulebook_scope=rulebook_scope,
+                readme=readme_notes,
+                rulebook=full_rulebook,
                 grounded_literals=focused_ctx.grounded_literals,
             )
             return [
@@ -1104,8 +892,8 @@ class SchemaContextBuilder:
                     messages=messages,
                     formatted_prompt=formatted_prompt,
                     description=description,
-                    sme_context=fast_readme,
-                    rulebook_context=rule_ctx,
+                    sme_context=readme_notes,
+                    rulebook_context=full_rulebook,
                     grounded_literals=list(focused_ctx.grounded_literals),
                     extra_metadata={
                         "small_db_fast_path": True,
@@ -1127,20 +915,6 @@ class SchemaContextBuilder:
                 raw_profile=raw_profile,
             )
             focused_schema = set(focused_ctx.focused_cols) or set(full_schema)
-
-        rule_ctx = ""
-        case_e_readme = readme_notes
-        if "e" in case_keys:
-            rule_ctx = self._retrieve_rulebook_context(
-                question=question,
-                vector_indexer=vector_indexer,
-                rulebook_text=rulebook_text,
-            )
-            case_e_readme = self._retrieve_readme_context(
-                question=question,
-                vector_indexer=vector_indexer,
-                readme_notes=readme_notes,
-            )
 
         variants: list[SchemaVariant] = []
         for key in case_keys:
@@ -1181,8 +955,8 @@ class SchemaContextBuilder:
                 cols = set(focused_schema)
                 prof = "maximal_profile"
                 in_sys = False
-                sme = case_e_readme
-                rules = rule_ctx
+                sme = readme_notes
+                rules = full_rulebook
                 lits = list(focused_ctx.grounded_literals)
 
             profile_extras = (
@@ -1195,7 +969,6 @@ class SchemaContextBuilder:
                 profile_type=prof,
                 readme=sme,
                 rulebook=rules,
-                rulebook_scope="rulebook_top_k",
                 grounded_literals=lits,
                 profile_extras=profile_extras,
             )
@@ -1210,7 +983,6 @@ class SchemaContextBuilder:
                 rulebook_context=rules,
                 grounded_literals=lits,
                 schema_in_system=in_sys,
-                rulebook_in_system=False,
             )
             variants.append(
                 SchemaVariant(
@@ -1226,7 +998,7 @@ class SchemaContextBuilder:
                     extra_metadata={
                         "small_db_fast_path": False,
                         "schema_in_system": in_sys,
-                        "rulebook_in_system": False,
+                        "rulebook_in_system": bool(rules),
                     },
                 )
             )
@@ -1240,5 +1012,4 @@ __all__ = [
     "SchemaVariant",
     "extract_readme_business_notes",
     "parse_case_spec",
-    "select_relevant_rulebook_sections",
 ]

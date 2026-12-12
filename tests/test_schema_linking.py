@@ -28,7 +28,6 @@ from zaic_2026_datamate.schema_linking.context_builder import (
     _is_pure_temporal_phrase,
     extract_readme_business_notes,
     parse_case_spec,
-    select_relevant_rulebook_sections,
 )
 from zaic_2026_datamate.schema_linking.task_aligned_linker import (
     TaskAlignedSchemaLinker,
@@ -279,8 +278,6 @@ def _build_sample_schema() -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
 
 def _build_indexers(
     metadata: dict[str, Any],
-    rulebook_text: str = "",
-    readme_text: str = "",
 ) -> tuple[HybridValueIndexer, SemanticVectorIndexer]:
     """Build real HybridValueIndexer and SemanticVectorIndexer backed by deterministic embedder."""
     val_idx = HybridValueIndexer()
@@ -290,11 +287,7 @@ def _build_indexers(
         model_path="stub-embedder",
         embedder=_DeterministicEmbedder(dimension=64),
     )
-    vec_idx.build_index(
-        processed_metadata=metadata,
-        rulebook_text=rulebook_text,
-        readme_text=readme_text,
-    )
+    vec_idx.build_index(processed_metadata=metadata)
     return val_idx, vec_idx
 
 
@@ -447,13 +440,12 @@ def test_prefix_caching_invariant_across_questions_and_clean_ddl_format() -> Non
         val_idx.close()
 
 
-# 4. as_of_date injection & rulebook IDF fallback tests
+# 4. as_of_date & full rulebook injection tests (non-fast-path / large DB)
 
 
-def test_as_of_date_and_rulebook_lexical_fallback_when_column_only_vector_index() -> None:
+def test_as_of_date_and_full_rulebook_in_system_when_normal_path() -> None:
     metadata, raw_profile = _build_sample_schema()
-    # Column-only FAISS index (index_rulebook=False -> rulebook_text="")
-    val_idx, vec_idx = _build_indexers(metadata, rulebook_text="")
+    val_idx, vec_idx = _build_indexers(metadata)
     rulebook = """# Rulebook
 
 Mọi câu hỏi dùng as_of_date làm ngày hôm nay.
@@ -470,21 +462,6 @@ Mọi câu hỏi dùng as_of_date làm ngày hôm nay.
 - Giá trị hàng tồn kho tính theo giá vốn đơn vị cơ bản.
 """
     try:
-        selected_rules = select_relevant_rulebook_sections(
-            question="Tổng công nợ và tuổi nợ của khách hàng là bao nhiêu?",
-            rulebook_text=rulebook,
-            top_k=1,
-        )
-        assert "Công nợ" in selected_rules
-
-        # Fallback to leading section when question has zero lexical overlap
-        fallback_rules = select_relevant_rulebook_sections(
-            question="xyz123 qwerty",
-            rulebook_text=rulebook,
-            top_k=2,
-        )
-        assert "as_of_date" in fallback_rules
-
         builder = SchemaContextBuilder(enable_small_db_fast_path=False)
         variants = builder.build_variants(
             question="Tỉ lệ đơn hủy trong tháng này là bao nhiêu?",
@@ -499,8 +476,12 @@ Mọi câu hỏi dùng as_of_date làm ngày hôm nay.
         case_c, case_e = variants
         assert "Ngày tham chiếu (as_of_date): 2026-06-24" in case_c.messages[1]["content"]
         assert "Ngày tham chiếu (as_of_date): 2026-06-24" in case_e.messages[1]["content"]
-        assert "Quy tắc nghiệp vụ liên quan:" in case_e.messages[1]["content"]
-        assert "Đơn hàng và doanh thu" in case_e.messages[1]["content"]
+        assert "Quy tắc nghiệp vụ (Rulebook):" not in case_c.messages[0]["content"]
+        assert "Quy tắc nghiệp vụ (Rulebook):" in case_e.messages[0]["content"]
+        assert "Kho và tồn kho" in case_e.messages[0]["content"]
+        assert "Quy tắc nghiệp vụ liên quan:" not in case_e.messages[1]["content"]
+        assert case_e.extra_metadata["rulebook_in_system"] is True
+        assert case_e.rulebook_context == rulebook.strip()
     finally:
         val_idx.close()
 
@@ -907,7 +888,7 @@ def test_cli_parser_defaults_and_no_mock_classes_in_production_modules() -> None
 
 
 def test_column_only_vector_index_skips_embedder_for_missing_doc_types() -> None:
-    """Verify column-only FAISS skips encoding/loading embedder on search_rules/search_readme and Small-DB Fast Path."""
+    """Verify column-only FAISS skips encoding/loading embedder on missing doc_types and Small-DB Fast Path."""
     metadata, raw_profile = _build_sample_schema()
     val_idx = HybridValueIndexer()
     val_idx.build_index(metadata)
@@ -931,14 +912,12 @@ def test_column_only_vector_index_skips_embedder_for_missing_doc_types() -> None
 
     embedder = _CountingEmbedder()
     vec_idx = SemanticVectorIndexer(model_path="stub-embedder", embedder=embedder)
-    vec_idx.build_index(processed_metadata=metadata, rulebook_text="", readme_text="")
+    vec_idx.build_index(processed_metadata=metadata)
     build_calls = embedder.encode_calls
     assert build_calls >= 1
 
     try:
         # Direct calls for missing doc_types must short-circuit with zero encode calls
-        assert vec_idx.search_rules("doanh thu tháng này", top_k=3) == []
-        assert vec_idx.search_readme("quy đổi đơn vị", top_k=2) == []
         assert vec_idx.search_by_types("doanh thu", {"rulebook": 3, "readme": 2}) == {
             "rulebook": [],
             "readme": [],
@@ -1262,31 +1241,22 @@ def test_small_db_fast_path_full_rulebook_in_system_and_description() -> None:
             == "full_schema, maximal_profile, readme, full_rulebook, grounded_values"
         )
 
-        # Empty rulebook_text with FAISS-indexed rulebook falls back to user top-k
-        vec_with_rules = SemanticVectorIndexer(
-            model_path="stub-embedder",
-            embedder=_DeterministicEmbedder(),
-        )
-        vec_with_rules.build_index(
-            processed_metadata=metadata,
-            rulebook_text=full_rulebook,
-            readme_text="",
-        )
-        fb_variants = builder.build_variants(
+        # Empty rulebook_text leaves rulebook absent from both system and user messages
+        empty_variants = builder.build_variants(
             question="Doanh thu quý 4 là bao nhiêu?",
             processed_metadata=metadata,
             value_indexer=val_idx,
-            vector_indexer=vec_with_rules,
+            vector_indexer=vec_idx,
             raw_profile=raw_profile,
             business_readme="",
             rulebook_text="",
             cases="ce",
         )
-        fb_v = fb_variants[0]
-        assert fb_v.extra_metadata.get("rulebook_in_system") is False
-        assert "Quy tắc nghiệp vụ (Rulebook):" not in fb_v.messages[0]["content"]
-        assert "Quy tắc nghiệp vụ liên quan:" in fb_v.messages[1]["content"]
-        assert fb_v.description == "full_schema, maximal_profile, rulebook_top_k"
+        empty_v = empty_variants[0]
+        assert empty_v.extra_metadata.get("rulebook_in_system") is False
+        assert "Quy tắc nghiệp vụ (Rulebook):" not in empty_v.messages[0]["content"]
+        assert "Quy tắc nghiệp vụ liên quan:" not in empty_v.messages[1]["content"]
+        assert empty_v.description == "full_schema, maximal_profile"
     finally:
         val_idx.close()
 
@@ -1320,7 +1290,7 @@ def test_variant_descriptions_and_to_dict_serialization() -> None:
         )
         assert (
             by_name["case_e"].description
-            == "focused_schema, maximal_profile, readme, rulebook_top_k, grounded_values"
+            == "focused_schema, maximal_profile, readme, full_rulebook, grounded_values"
         )
 
         # Verify to_dict persists description on every variant_trace entry
@@ -1355,7 +1325,7 @@ def test_variant_descriptions_and_to_dict_serialization() -> None:
         )
         assert (
             traces_by_case["case_e"]["description"]
-            == "focused_schema, maximal_profile, readme, rulebook_top_k, grounded_values"
+            == "focused_schema, maximal_profile, readme, full_rulebook, grounded_values"
         )
     finally:
         val_idx.close()
@@ -1403,6 +1373,47 @@ def test_small_db_fast_path_retry_preserves_rulebook_in_system() -> None:
         retry_msgs = stub_llm.calls[1]["prompts"][0]
         assert "Quy tắc nghiệp vụ (Rulebook):" in retry_msgs[0]["content"]
         assert "Quy tắc nghiệp vụ liên quan:" not in retry_msgs[1]["content"]
+    finally:
+        val_idx.close()
+
+
+def test_large_db_30_cols_case_e_injects_full_rulebook_in_system() -> None:
+    """Verify a >25-column DB (non-fast-path) injects full rulebook in case_e system message."""
+    large_meta = {
+        f"don_hang.col_{i}": {
+            "data_format": "TEXT",
+            "minimal_profile": f"Cột dữ liệu số {i}",
+            "maximal_profile": f"Cột dữ liệu số {i}",
+            "top_10_samples": {f"val_{i}": 1},
+        }
+        for i in range(30)
+    }
+    val_idx, vec_idx = _build_indexers(large_meta)
+    full_rulebook = (
+        "## 1. Doanh thu\nBỏ đơn hủy.\n\n"
+        "## 5. Kho\nTính giá vốn bình quân.\n\n"
+        "## 9. Đáp án\nLàm tròn 2 chữ số."
+    )
+    try:
+        builder = SchemaContextBuilder(small_db_max_cols=25, enable_small_db_fast_path=True)
+        variants = builder.build_variants(
+            question="Tổng doanh thu là bao nhiêu?",
+            processed_metadata=large_meta,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            rulebook_text=full_rulebook,
+            cases="ce",
+        )
+        assert len(variants) == 2
+        case_c, case_e = variants
+        assert case_c.extra_metadata["small_db_fast_path"] is False
+        assert case_e.extra_metadata["small_db_fast_path"] is False
+        assert case_c.extra_metadata["rulebook_in_system"] is False
+        assert case_e.extra_metadata["rulebook_in_system"] is True
+        assert "Quy tắc nghiệp vụ (Rulebook):" not in case_c.messages[0]["content"]
+        assert full_rulebook in case_e.messages[0]["content"]
+        assert "Quy tắc nghiệp vụ liên quan:" not in case_e.messages[1]["content"]
+        assert "full_rulebook" in case_e.description
     finally:
         val_idx.close()
 

@@ -1,4 +1,4 @@
-"""Unit and integration tests for SemanticVectorIndexer and Markdown chunking."""
+"""Unit and integration tests for SemanticVectorIndexer."""
 
 from __future__ import annotations
 
@@ -26,14 +26,6 @@ from zaic_2026_datamate.profiling.vector_indexer import (
     SemanticVectorIndexer,
     clear_embedder_cache,
     get_embedder_cache_size,
-    parse_markdown_hierarchical,
-    recursive_split_paragraph,
-)
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-REAL_RULEBOOK_PATH = REPO_ROOT / "dataset" / "train" / "rulebook.md"
-REAL_DEV001_README_PATH = (
-    REPO_ROOT / "dataset" / "public_test" / "data" / "dev_001" / "README.md"
 )
 
 
@@ -312,130 +304,6 @@ def test_encode_texts_encode_variants_and_errors() -> None:
         idx_invalid._encode_texts(["abc"])
 
 
-def test_parse_markdown_nfc_code_blocks_and_h3_flush() -> None:
-    """Verify NFC normalization, fenced code ignoring, H1 exclusion, and H3 flushing."""
-    nfd_heading = unicodedata.normalize("NFD", "Cà phê")
-    nfd_body = unicodedata.normalize("NFD", "Giá bán tính theo đơn vị cơ bản.")
-    md = (
-        "# Tài liệu gốc H1\n\n"
-        "## 6. Theo ngành\n"
-        "Luật chung của mục ngành.\n\n"
-        "```sql\n"
-        "# Comment inside code block must not become H1\n\n"
-        "SELECT * FROM orders;\n"
-        "```\n\n"
-        "```inline_fence```\n\n"
-        f"### {nfd_heading}\n"
-        f"{nfd_body}\n\n"
-        "### Nhà thuốc\n"
-        "Thuốc kê đơn tính theo danh mục.\n"
-    )
-    chunks = parse_markdown_hierarchical(md, min_chunk_chars=500)
-
-    # No H1 title dilution and no code block leakage
-    for chunk in chunks:
-        assert "Tài liệu gốc H1" not in chunk
-        assert "SELECT * FROM orders" not in chunk
-        assert "Comment inside code block" not in chunk
-        assert "inline_fence" not in chunk
-        assert chunk == unicodedata.normalize("NFC", chunk)
-
-    # H3 sections must remain completely separated despite high min_chunk_chars
-    coffee_chunks = [c for c in chunks if "Cà phê" in c]
-    pharma_chunks = [c for c in chunks if "Nhà thuốc" in c]
-    assert len(coffee_chunks) == 1
-    assert len(pharma_chunks) == 1
-    assert "Nhà thuốc" not in coffee_chunks[0]
-    assert "Cà phê" not in pharma_chunks[0]
-    assert coffee_chunks[0].startswith("[Mục: 6. Theo ngành > Cà phê]")
-    assert pharma_chunks[0].startswith("[Mục: 6. Theo ngành > Nhà thuốc]")
-
-
-def test_parse_markdown_table_splitting_thresholds_and_strict_separator() -> None:
-    """Verify table row decomposition with default threshold=1 and intact mode for larger threshold."""
-    md = (
-        "## Luật bảng\n"
-        "| Luật | Mặc định | Ghi chú |\n"
-        "| :--- | :---: | ---: |\n"
-        "| Size L | Kết thúc bằng (L) | Không phân biệt hoa thường |\n\n"
-        "Dòng chứa | dấu --- gạch | không phải bảng.\n"
-    )
-
-    split_chunks = parse_markdown_hierarchical(md)
-    assert any(
-        c == "[Mục: Luật bảng] Luật: Size L -> Mặc định: Kết thúc bằng (L); Ghi chú: Không phân biệt hoa thường"
-        for c in split_chunks
-    )
-    assert any("không phải bảng" in c for c in split_chunks)
-
-    intact_chunks = parse_markdown_hierarchical(md, min_table_rows_for_split=3)
-    assert any("| :--- | :---: | ---: |" in c for c in intact_chunks)
-
-
-def test_nested_bullet_parent_context_preservation_synthetic() -> None:
-    """Verify long nested bullet lists repeat their parent bullet on every split sub-chunk."""
-    parent = "- **Quy đổi đơn vị**: số lượng ghi theo đơn vị của dòng:"
-    children = [
-        f"  - Sản phẩm số {idx:02d}: 1 thùng = {12 + idx} chai"
-        for idx in range(1, 25)
-    ]
-    md = "## Quy ước\n- Dữ liệu đến cuối tháng.\n" + parent + "\n" + "\n".join(children)
-
-    chunks = parse_markdown_hierarchical(md, max_chars=260, min_chunk_chars=50)
-    conversion_chunks = [c for c in chunks if "Sản phẩm số" in c]
-    assert len(conversion_chunks) >= 3
-    for chunk in conversion_chunks:
-        assert chunk.startswith("[Mục: Quy ước] " + parent)
-    # Standalone bullet is preserved
-    assert any("Dữ liệu đến cuối tháng." in c for c in chunks)
-
-    # Direct call to recursive_split_paragraph also preserves parent bullet
-    direct = recursive_split_paragraph(parent + "\n" + "\n".join(children), max_chars=240)
-    assert len(direct) >= 3
-    assert all(c.startswith(parent) for c in direct)
-
-
-@pytest.mark.skipif(not REAL_RULEBOOK_PATH.is_file(), reason="Real rulebook.md not present")
-def test_parse_markdown_real_rulebook_section_6() -> None:
-    """Verify Section 6 H3 subsections in real rulebook.md stay isolated and cleanly decomposed."""
-    text = REAL_RULEBOOK_PATH.read_text(encoding="utf-8")
-    chunks = parse_markdown_hierarchical(text)
-
-    cafe_chunks = [c for c in chunks if "[Mục: 6. Theo ngành > Cà phê]" in c]
-    pharma_chunks = [c for c in chunks if "[Mục: 6. Theo ngành > Nhà thuốc]" in c]
-    vlxd_chunks = [
-        c for c in chunks if "[Mục: 6. Theo ngành > Vật liệu xây dựng]" in c
-    ]
-
-    assert len(cafe_chunks) == 1
-    assert len(pharma_chunks) == 4
-    assert len(vlxd_chunks) == 1
-    for c in cafe_chunks + pharma_chunks + vlxd_chunks:
-        assert "|---|" not in c
-        assert "Luật:" in c and "-> Mặc định:" in c
-    assert all("Nhà thuốc" not in c and "Vật liệu xây dựng" not in c for c in cafe_chunks)
-    assert all("Cà phê" not in c and "Vật liệu xây dựng" not in c for c in pharma_chunks)
-
-
-@pytest.mark.skipif(
-    not REAL_DEV001_README_PATH.is_file(), reason="Real dev_001/README.md not present"
-)
-def test_parse_markdown_real_dev001_readme_nested_bullets() -> None:
-    """Verify long unit-conversion bullet list in dev_001/README.md preserves parent bullet."""
-    text = REAL_DEV001_README_PATH.read_text(encoding="utf-8")
-    chunks = parse_markdown_hierarchical(text)
-
-    parent_phrase = "- **Quy đổi đơn vị**: số lượng ghi theo đơn vị của dòng:"
-    unit_chunks = [c for c in chunks if "1 thùng =" in c or "1 lốc =" in c]
-    assert len(unit_chunks) >= 3
-    for chunk in unit_chunks:
-        assert parent_phrase in chunk
-        assert chunk.startswith("[Mục: Quy ước] ")
-    # First and last products are both present
-    assert any("Coca Cola 330ml" in c for c in unit_chunks)
-    assert any("Nhang Quảng Trí bó" in c for c in unit_chunks)
-
-
 def test_build_index_input_shapes_vietnamese_template_and_dim_reconciliation() -> None:
     """Verify all 3 metadata input shapes, exact Vietnamese template, and dynamic dim sync."""
     long_sample = "Giá trị mẫu rất dài vượt quá bốn mươi ký tự để kiểm tra không bị cắt ngắn"
@@ -541,7 +409,7 @@ def test_build_index_input_shapes_vietnamese_template_and_dim_reconciliation() -
 
 
 def test_search_methods_and_single_pass_search_by_types() -> None:
-    """Verify search_columns/rules/readme, shallow-copy safety, NFC query, and 1-pass search_by_types."""
+    """Verify search_columns, shallow-copy safety, NFC query, and 1-pass search_by_types."""
     stub = _StubEmbedder(dimension=64)
     indexer = SemanticVectorIndexer(embedder=stub)
 
@@ -555,33 +423,16 @@ def test_search_methods_and_single_pass_search_by_types() -> None:
             "top_10_samples": {"Chị Lan": 5},
         },
     }
-    rulebook = (
-        "## 1. Đơn hàng và doanh thu\n"
-        "| Luật | Mặc định |\n"
-        "|---|---|\n"
-        "| Doanh thu | Chỉ tính đơn không huỷ và không trả hàng |\n"
-        "| Công nợ | Tính các đơn ghi nợ còn lại |\n"
-    )
-    readme = (
-        "## Quy ước\n"
-        "Cửa hàng bán cà phê và đồ uống mang đi với đơn vị ly.\n"
-    )
 
-    total = indexer.build_index(meta, rulebook_text=rulebook, readme_text=readme)
-    assert total == 5
+    total = indexer.build_index(meta)
+    assert total == 2
 
     # NFD query matches NFC indexed content
-    nfd_query = unicodedata.normalize("NFD", "doanh thu đơn không huỷ")
+    nfd_query = unicodedata.normalize("NFD", "doanh thu bán hàng")
     cols = indexer.search_columns(nfd_query, top_k=2)
-    rules = indexer.search_rules(nfd_query, top_k=1)
-    readmes = indexer.search_readme("cà phê đồ uống", top_k=1)
 
     assert len(cols) == 2
     assert all(item["type"] == "column" and "score" in item for item in cols)
-    assert len(rules) == 1
-    assert rules[0]["type"] == "rulebook"
-    assert len(readmes) == 1
-    assert readmes[0]["type"] == "readme"
 
     # Mutating returned dict does not mutate doc_map
     cols[0]["content"] = "MUTATED"
@@ -593,13 +444,11 @@ def test_search_methods_and_single_pass_search_by_types() -> None:
     # search_by_types encodes the query EXACTLY ONCE
     calls_before = stub.call_count
     grouped = indexer.search_by_types(
-        "doanh thu bán hàng cà phê",
-        {"column": 1, "rulebook": 2, "readme": 1, "nonexistent": 3},
+        "doanh thu bán hàng",
+        {"column": 1, "nonexistent": 3},
     )
     assert stub.call_count == calls_before + 1
     assert len(grouped["column"]) == 1
-    assert len(grouped["rulebook"]) == 2
-    assert len(grouped["readme"]) == 1
     assert grouped["nonexistent"] == []
 
 
@@ -611,35 +460,24 @@ def test_merge_zero_embedder_calls_dedup_and_dimension_guard() -> None:
     idx_a = SemanticVectorIndexer(embedder=stub_a)
     idx_b = SemanticVectorIndexer(embedder=stub_b)
 
-    idx_a.build_index(
-        {"ban_hang.ngay": {"minimal_profile": "Ngày bán hàng."}},
-        rulebook_text="## 1. Luật\n| Luật | Mặc định |\n|---|---|\n| A | Quy tắc A |\n",
-    )
+    idx_a.build_index({"ban_hang.ngay": {"minimal_profile": "Ngày bán hàng."}})
     idx_b.build_index(
         {
             "ban_hang.ngay": {"minimal_profile": "Trùng key cột phải bỏ qua."},
             "calendar.date": {"minimal_profile": "Ngày dương lịch tra cứu."},
-        },
-        rulebook_text="## 1. Luật\n| Luật | Mặc định |\n|---|---|\n| A | Trùng rule_0 |\n",
-        readme_text="## Lịch\nBảng lịch âm dương Việt Nam.\n",
+        }
     )
 
     calls_a_before = stub_a.call_count
     calls_b_before = stub_b.call_count
 
     added = idx_a.merge(idx_b)
-    # Added calendar.date + readme_0; skipped duplicate column ban_hang.ngay & rulebook rule_0
-    assert added == 2
+    # Added calendar.date; skipped duplicate column ban_hang.ngay
+    assert added == 1
     assert stub_a.call_count == calls_a_before
     assert stub_b.call_count == calls_b_before
-    assert idx_a.index.ntotal == 4
-    assert len(idx_a.doc_map) == 4
-
-    # Same key under a different doc_type is NOT treated as duplicate
-    idx_c = SemanticVectorIndexer(embedder=_StubEmbedder(dimension=64))
-    idx_c.build_index({"rule_0": {"minimal_profile": "Cột trùng tên key với rule_0."}})
-    assert idx_a.merge(idx_c) == 1
-    assert idx_a.index.ntotal == 5
+    assert idx_a.index.ntotal == 2
+    assert len(idx_a.doc_map) == 2
 
     # Merging into an empty target adopts source dimension with 0 embedder calls
     empty_stub = _StubEmbedder(dimension=128)
@@ -669,7 +507,6 @@ def test_save_and_load_roundtrip_and_corruption_guards(tmp_path: Path) -> None:
     )
     indexer.build_index(
         {"sales.amount": {"minimal_profile": "Tổng tiền đơn hàng."}},
-        readme_text="## Giới thiệu\nDữ liệu bán lẻ.\n",
     )
 
     save_dir = tmp_path / "vector_store"
@@ -685,7 +522,7 @@ def test_save_and_load_roundtrip_and_corruption_guards(tmp_path: Path) -> None:
         "model_path": "custom/vn-embed-model",
         "max_length": 1024,
         "batch_size": 16,
-        "total_docs": 2,
+        "total_docs": 1,
     }
 
     # Load without overrides restores saved model_path, max_length, batch_size, and dimension
@@ -694,7 +531,7 @@ def test_save_and_load_roundtrip_and_corruption_guards(tmp_path: Path) -> None:
     assert loaded.max_length == 1024
     assert loaded.batch_size == 16
     assert loaded.dimension == 48
-    assert loaded.index.ntotal == 2
+    assert loaded.index.ntotal == 1
     assert loaded.doc_map == indexer.doc_map
 
     orig_hits = indexer.search_columns("Tổng tiền đơn hàng", top_k=1)

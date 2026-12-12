@@ -938,9 +938,6 @@ class TaskAlignedSchemaLinker:
                     )
                     if not st["current_schema"].issubset(variant.schema_cols):
                         schema_in_sys = False
-                    rulebook_in_sys = bool(
-                        variant.extra_metadata.get("rulebook_in_system", False)
-                    )
 
                     reprompt_guidance = SCHEMA_LINKING_RETRY_GUIDANCE_TEMPLATE.format(
                         previous_sql=test_sql,
@@ -960,7 +957,6 @@ class TaskAlignedSchemaLinker:
                         ),
                         reprompt_warning=reprompt_guidance,
                         schema_in_system=schema_in_sys,
-                        rulebook_in_system=rulebook_in_sys,
                     )
                     st["retry_messages"] = retry_msgs
                     retry_indices.append(st_idx)

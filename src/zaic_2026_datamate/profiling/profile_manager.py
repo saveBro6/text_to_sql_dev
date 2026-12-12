@@ -15,7 +15,6 @@ import os
 import sqlite3
 import tempfile
 import time
-import unicodedata
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self, TypedDict
@@ -101,22 +100,6 @@ def _read_json(path: Path) -> Any | None:
             return json.load(handle)
     except (OSError, json.JSONDecodeError):
         return None
-
-
-def _read_text_file(path: Path | None) -> str:
-    """Safely read and NFC-normalize a UTF-8 text file, returning empty string if missing."""
-    if path is None or not path.is_file():
-        return ""
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        try:
-            raw = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return ""
-    except OSError:
-        return ""
-    return unicodedata.normalize("NFC", raw).strip()
 
 
 def _is_valid_faiss_dir(faiss_dir: Path) -> bool:
@@ -229,11 +212,7 @@ def _build_split_calendar_indexes(
             embedder=embedder,
             gpu_memory_utilization=embed_gpu_memory_utilization,
         )
-        vector_indexer.build_index(
-            processed_metadata=metadata,
-            rulebook_text="",
-            readme_text="",
-        )
+        vector_indexer.build_index(processed_metadata=metadata)
         vector_indexer.save(faiss_dir)
     except BaseException:
         value_indexer.close()
@@ -352,10 +331,8 @@ def profile_split_calendar(
 class ProfilingOrchestrator:
     """Central orchestrator coordinating ingestion, cleaning, profiling, and dual indexing.
 
-    By default, SemanticVectorIndexer indexes only database column profiles and skips
-    chunking/embedding README.md and rulebook.md (controlled by index_readme and
-    index_rulebook). Business README.md is still passed to ProfileLLMSummarizer for
-    accurate Vietnamese column semantic summaries.
+    SemanticVectorIndexer indexes database column profiles only. Business README.md is
+    passed to ProfileLLMSummarizer for accurate Vietnamese column semantic summaries.
     """
 
     def __init__(
@@ -372,8 +349,6 @@ class ProfilingOrchestrator:
         calendar_artifacts: CalendarArtifacts | None = None,
         calendar_metadata: dict[str, ProcessedColumnMetadata] | None = None,
         clean_db: bool = True,
-        index_rulebook: bool = False,
-        index_readme: bool = False,
     ) -> None:
         """Initialize ProfilingOrchestrator.
 
@@ -395,8 +370,6 @@ class ProfilingOrchestrator:
             calendar_metadata: Optional precomputed split-level calendar metadata mapping
                 used during Phase 1 summarization before calendar indexes are built.
             clean_db: If True, runs DatabaseCleaner in-place before raw profiling.
-            index_rulebook: If True, chunks and embeds rulebook.md into FAISS. Defaults to False.
-            index_readme: If True, chunks and embeds README.md into FAISS. Defaults to False.
         """
         self.business_dir = Path(business_dir).resolve()
         self.llm_engine = llm_engine
@@ -415,8 +388,6 @@ class ProfilingOrchestrator:
             )
         )
         self.clean_db = bool(clean_db)
-        self.index_rulebook = bool(index_rulebook)
-        self.index_readme = bool(index_readme)
 
         cal_candidate = self.business_dir.parent.parent / "calendar.csv"
         self.calendar_path: Path | None = (
@@ -476,10 +447,6 @@ class ProfilingOrchestrator:
         if manifest.get("format_version") != PROFILE_CACHE_FORMAT_VERSION:
             return False
         if manifest.get("vector_model_path") != self.vector_model_path:
-            return False
-        if bool(manifest.get("index_rulebook")) != self.index_rulebook:
-            return False
-        if bool(manifest.get("index_readme")) != self.index_readme:
             return False
 
         return (
@@ -691,13 +658,6 @@ class ProfilingOrchestrator:
                 value_indexer.merge(self.calendar_artifacts["value_indexer"])
             value_indexer.save(self._value_index_path())
 
-            rulebook_text = (
-                _read_text_file(self.rulebook_path) if self.index_rulebook else ""
-            )
-            vector_readme_text = (
-                load_business_readme(self.business_dir) if self.index_readme else ""
-            )
-
             vector_indexer = SemanticVectorIndexer(
                 model_path=self.vector_model_path,
                 embedder=self.embedder,
@@ -707,8 +667,6 @@ class ProfilingOrchestrator:
                 processed_metadata=(
                     biz_only_metadata if reuse_cal_vec else processed_metadata
                 ),
-                rulebook_text=rulebook_text,
-                readme_text=vector_readme_text,
             )
             if reuse_cal_vec and self.calendar_artifacts is not None:
                 vector_indexer.merge(self.calendar_artifacts["vector_indexer"])
@@ -725,8 +683,6 @@ class ProfilingOrchestrator:
             "business_id": self.business_dir.name,
             "db_path": str(resolved_db) if resolved_db is not None else None,
             "vector_model_path": self.vector_model_path,
-            "index_rulebook": self.index_rulebook,
-            "index_readme": self.index_readme,
             "column_count": len(processed_metadata),
             "value_count": value_indexer.indexed_count,
             "vector_doc_count": len(vector_indexer.doc_map),
@@ -798,16 +754,6 @@ class ProfilingOrchestrator:
         pipeline = self.run_pipeline()
         return pipeline["vector_indexer"].search_columns(query, top_k=top_k)
 
-    def search_rules(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
-        """Search top semantically matching rulebook clauses (empty if index_rulebook=False)."""
-        pipeline = self.run_pipeline()
-        return pipeline["vector_indexer"].search_rules(query, top_k=top_k)
-
-    def search_readme(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
-        """Search top semantically matching README sections (empty if index_readme=False)."""
-        pipeline = self.run_pipeline()
-        return pipeline["vector_indexer"].search_readme(query, top_k=top_k)
-
 
 def profile_split(
     split: str | Path = "train",
@@ -822,8 +768,6 @@ def profile_split(
     llm_engine: LLMEngineProtocol | Any | None = None,
     embedder: Any | None = None,
     clean_db: bool = True,
-    index_rulebook: bool = False,
-    index_readme: bool = False,
 ) -> dict[str, Any]:
     """Run two-phase profiling and dual indexing across one business or a dataset split.
 
@@ -894,8 +838,6 @@ def profile_split(
             db_path=_resolve_external_db(b_dir.name),
             calendar_path=cal_path if has_calendar else None,
             clean_db=clean_db,
-            index_rulebook=index_rulebook,
-            index_readme=index_readme,
         )
         biz_needs_rebuild[b_dir.name] = not probe.has_valid_cache()
 
@@ -956,8 +898,6 @@ def profile_split(
                     calendar_path=cal_path if has_calendar else None,
                     calendar_metadata=cal_metadata,
                     clean_db=clean_db,
-                    index_rulebook=index_rulebook,
-                    index_readme=index_readme,
                 ) as orchestrator:
                     b_db, b_raw, b_meta = orchestrator.prepare_metadata()
                 elapsed_p1 = time.perf_counter() - t_b1
@@ -1035,8 +975,6 @@ def profile_split(
                 calendar_path=cal_path if has_calendar else None,
                 calendar_artifacts=calendar_artifacts,
                 clean_db=clean_db,
-                index_rulebook=index_rulebook,
-                index_readme=index_readme,
             ) as orchestrator:
                 if b_dir.name in phase1_biz_data:
                     b_db, b_raw, b_meta, elapsed_p1 = phase1_biz_data[b_dir.name]

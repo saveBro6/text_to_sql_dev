@@ -53,8 +53,6 @@ from zaic_2026_datamate.profiling.vector_indexer import (
     SemanticVectorIndexer,
     clear_embedder_cache,
     get_embedder_cache_size,
-    parse_markdown_hierarchical,
-    recursive_split_paragraph,
 )
 
 __all__ = [
@@ -94,10 +92,8 @@ __all__ = [
     "hybrid_string_score",
     "load_business_readme",
     "normalize_text",
-    "parse_markdown_hierarchical",
     "profile_calendar_csv",
     "profile_split",
     "profile_split_calendar",
-    "recursive_split_paragraph",
     "resolve_biz_dir",
 ]

@@ -11,7 +11,6 @@ from zaic_2026_datamate.schema_linking.context_builder import (
     SchemaVariant,
     extract_readme_business_notes,
     parse_case_spec,
-    select_relevant_rulebook_sections,
 )
 from zaic_2026_datamate.schema_linking.ddl_formatter import (
     extract_column_dict,
@@ -48,6 +47,5 @@ __all__ = [
     "normalize_identifier",
     "parse_case_spec",
     "sanitize_sql_comment",
-    "select_relevant_rulebook_sections",
     "task_aligned_schema_linking",
 ]
