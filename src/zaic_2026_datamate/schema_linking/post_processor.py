@@ -16,7 +16,8 @@ from typing import Any
 import sqlglot
 from sqlglot import exp
 
-from zaic_2026_datamate.ingestion.sql_utils import quote_ident
+from zaic_2026_datamate.constants import DEFAULT_SQL_MAX_PAREN_DEPTH
+from zaic_2026_datamate.ingestion.sql_utils import max_sql_paren_depth, quote_ident
 from zaic_2026_datamate.schema_linking.ast_parser import SQLASTExtractor
 from zaic_2026_datamate.schema_linking.ddl_formatter import (
     extract_column_dict,
@@ -276,32 +277,52 @@ class SchemaPostProcessor:
             cleaned_sql = SQLASTExtractor.clean_sql(raw_sql) or raw_sql.strip()
 
             # Pass 1: sqlglot AST extraction
-            try:
-                trees = sqlglot.parse(cleaned_sql, read="sqlite")
-                for tree in trees:
-                    if tree is None:
-                        continue
-                    cte_names = {
-                        cte.alias_or_name
-                        for cte in tree.find_all(exp.CTE)
-                        if cte.alias_or_name
-                    }
-                    for table in tree.find_all(exp.Table):
-                        t_name = table.name.strip() if table.name else ""
-                        if not t_name or t_name in cte_names:
+            paren_depth = max_sql_paren_depth(cleaned_sql)
+            if paren_depth > DEFAULT_SQL_MAX_PAREN_DEPTH:
+                logger.warning(
+                    "Alias AST parse skipped due to nesting depth "
+                    "(max_paren_depth=%d > %d): %s",
+                    paren_depth,
+                    DEFAULT_SQL_MAX_PAREN_DEPTH,
+                    cleaned_sql[:500],
+                )
+            else:
+                try:
+                    trees = sqlglot.parse(cleaned_sql, read="sqlite")
+                    for tree in trees:
+                        if tree is None:
                             continue
-                        aliases[t_name] = t_name
-                        if table.alias:
-                            clean_alias = table.alias.strip()
-                            if clean_alias and clean_alias.upper() not in _RESERVED_ALIAS_WORDS:
-                                aliases[clean_alias] = t_name
-            except (
-                sqlglot.errors.SqlglotError,
-                ValueError,
-                TypeError,
-                AttributeError,
-            ):
-                pass
+                        cte_names = {
+                            cte.alias_or_name
+                            for cte in tree.find_all(exp.CTE)
+                            if cte.alias_or_name
+                        }
+                        for table in tree.find_all(exp.Table):
+                            t_name = table.name.strip() if table.name else ""
+                            if not t_name or t_name in cte_names:
+                                continue
+                            aliases[t_name] = t_name
+                            if table.alias:
+                                clean_alias = table.alias.strip()
+                                if (
+                                    clean_alias
+                                    and clean_alias.upper() not in _RESERVED_ALIAS_WORDS
+                                ):
+                                    aliases[clean_alias] = t_name
+                except (
+                    sqlglot.errors.SqlglotError,
+                    RecursionError,
+                    ValueError,
+                    TypeError,
+                    AttributeError,
+                ) as exc:
+                    if isinstance(exc, RecursionError):
+                        logger.warning(
+                            "Alias AST parse failed (%s, max_paren_depth=%d): %s",
+                            type(exc).__name__,
+                            paren_depth,
+                            cleaned_sql[:500],
+                        )
 
             # Pass 2: quote-aware regex augmentation on non-literal SQL segments
             masked_sql = _STRING_AND_COMMENT_MASK_RE.sub(" ", cleaned_sql)

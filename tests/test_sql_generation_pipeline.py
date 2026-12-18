@@ -1022,3 +1022,40 @@ def test_pipeline_and_cli_self_consistency_defaults_and_trace_log(
     assert len(sc_log["clusters"]) == 2
     assert sc_log["clusters"][0]["votes"] == 5
     assert len(sc_log["candidates"]) == 7
+
+
+def test_sql_generator_recovers_from_deep_nesting_validation_error(
+    tmp_path: Path,
+) -> None:
+    db_path = _build_test_db(tmp_path / "biz_deep.db")
+    meta = _sample_meta()
+
+    deep_expr = '"status"'
+    for _ in range(50):
+        deep_expr = f"REPLACE({deep_expr}, 'á', 'a')"
+
+    wave0 = [
+        f'Chuẩn hóa chuỗi</think>\nTYPE: number\nSELECT SUM("revenue") FROM "Sales" WHERE {deep_expr} = \'Hoan thanh\'',
+    ]
+    wave1 = [
+        'Dùng giá trị chuẩn từ DDL</think>\nTYPE: number\nSELECT SUM("revenue") FROM "Sales" WHERE "status" = \'Hoàn thành\'',
+    ]
+
+    fake_llm = ScriptedLLMEngine([wave0, wave1])
+    generator = SQLGenerator(llm_engine=fake_llm, max_retries=1, num_candidates=1)
+    res = generator.generate_single(
+        question_item=QuestionItem("q_deep", "biz_deep", "Tổng doanh thu?", "2026-03-31"),
+        linking_result=SchemaLinkingResult(
+            final_linked_schema={'"Sales"."revenue"', '"Sales"."status"'},
+            canonical_schema={"Sales.revenue", "Sales.status"},
+        ),
+        processed_metadata=meta,
+        db_path=db_path,
+    )
+
+    assert res.abstain_triggered is False
+    assert res.retry_count == 1
+    assert len(res.attempts) == 2
+    assert any("lồng nhau quá sâu" in issue for issue in res.attempts[0].validation_issues)
+    assert res.execution is not None
+    assert res.execution.rows == [(200000.0,)]

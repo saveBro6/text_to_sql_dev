@@ -293,6 +293,7 @@ DEFAULT_SQL_PRESENCE_PENALTY: float = 0.0
 DEFAULT_SQL_REPETITION_PENALTY: float = 1.0
 DEFAULT_SQL_STOP_TOKENS: tuple[str, ...] = ("<|im_end|>", "<|endoftext|>")
 DEFAULT_SQL_MAX_RETRIES: int = 2
+DEFAULT_SQL_MAX_PAREN_DEPTH: int = 25
 DEFAULT_SQL_NUM_CANDIDATES: int = 7
 DEFAULT_SQL_ABSTAIN_THRESHOLD: float = 0.5
 DEFAULT_SQL_TIMEOUT_SECONDS: float = 15.0
@@ -423,6 +424,7 @@ Hướng dẫn suy luận từng bước bên trong <think>...</think> (ngắn g
      - Lọc ngày theo chuẩn ISO 'YYYY-MM-DD'. Nếu cột có giờ phút giây, dùng khoảng nửa mở (>= 'YYYY-MM-DD' AND < '<ngày_kế_tiếp>') hoặc DATE(...).
      - Luôn bọc mẫu số bằng NULLIF(<mẫu_số>, 0).
      - Giữ SQL đơn giản, đúng độ mịn; nếu dùng CTE, mọi cột dùng ở truy vấn ngoài bắt buộc phải được SELECT rõ từ CTE trước.
+     - Không lồng hàm quá sâu (ví dụ chuỗi REPLACE(...) dài để bỏ dấu/chuẩn hóa ký tự); hãy lọc trực tiếp theo giá trị chuẩn có trong DDL, mục Giá trị khớp trong CSDL và các dòng mẫu.
 5. Chốt TYPE & hình dạng SQL (khớp với bảng type trong Rulebook):
   - Giá trị đơn (number, percent, string, date, boolean): trả về đúng 1 dòng 1 cột.
   - string: dùng khi câu hỏi hướng tới đúng 1 thực thể/nhãn duy nhất (bao gồm câu hỏi chọn 1 đối tượng đứng đầu theo xếp hạng/cực trị), trừ khi Rulebook quy định trả tất cả các mục đồng hạng.
@@ -504,6 +506,7 @@ __all__ = [
     "DEFAULT_SMALL_DB_MAX_COLS",
     "DEFAULT_SQL_ABSTAIN_THRESHOLD",
     "DEFAULT_SQL_LLM_MAX_LENGTH",
+    "DEFAULT_SQL_MAX_PAREN_DEPTH",
     "DEFAULT_SQL_MAX_RETRIES",
     "DEFAULT_SQL_MAX_ROWS",
     "DEFAULT_SQL_MAX_TOKENS",

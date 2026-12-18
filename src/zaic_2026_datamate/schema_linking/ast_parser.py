@@ -8,6 +8,7 @@ malformed LLM trial completions.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -15,7 +16,10 @@ from dataclasses import dataclass
 import sqlglot
 from sqlglot import exp
 
-from zaic_2026_datamate.ingestion.sql_utils import quote_ident
+from zaic_2026_datamate.constants import DEFAULT_SQL_MAX_PAREN_DEPTH
+from zaic_2026_datamate.ingestion.sql_utils import max_sql_paren_depth, quote_ident
+
+logger = logging.getLogger(__name__)
 
 _CLOSED_THINK_RE: re.Pattern[str] = re.compile(
     r"<think>.*?</think>",
@@ -513,15 +517,34 @@ class SQLASTExtractor:
         known_cols_set, table_to_cols = _normalize_known_columns(known_columns)
         quoted_sql = _prequote_known_columns(cleaned, known_cols_set)
 
+        paren_depth = max_sql_paren_depth(quoted_sql)
+        if paren_depth > DEFAULT_SQL_MAX_PAREN_DEPTH:
+            logger.warning(
+                "Schema linking AST parse skipped due to nesting depth "
+                "(max_paren_depth=%d > %d): %s",
+                paren_depth,
+                DEFAULT_SQL_MAX_PAREN_DEPTH,
+                cleaned[:500],
+            )
+            return self._parse_with_fallback(cleaned, table_to_cols, known_cols_set)
+
         try:
             return self._parse_with_sqlglot(quoted_sql, table_to_cols, known_cols_set)
         except (
             sqlglot.errors.SqlglotError,
+            RecursionError,
             ValueError,
             TypeError,
             AttributeError,
             KeyError,
-        ):
+        ) as exc:
+            if isinstance(exc, RecursionError):
+                logger.warning(
+                    "Schema linking AST parse failed (%s, max_paren_depth=%d): %s",
+                    type(exc).__name__,
+                    paren_depth,
+                    cleaned[:500],
+                )
             return self._parse_with_fallback(cleaned, table_to_cols, known_cols_set)
 
     def extract_column_literal_pairs(
@@ -541,6 +564,20 @@ class SQLASTExtractor:
 
         known_cols_set, table_to_cols = _normalize_known_columns(known_columns)
         quoted_sql = _prequote_known_columns(cleaned, known_cols_set)
+
+        paren_depth = max_sql_paren_depth(quoted_sql)
+        if paren_depth > DEFAULT_SQL_MAX_PAREN_DEPTH:
+            logger.warning(
+                "Schema linking predicate AST parse skipped due to nesting depth "
+                "(max_paren_depth=%d > %d): %s",
+                paren_depth,
+                DEFAULT_SQL_MAX_PAREN_DEPTH,
+                cleaned[:500],
+            )
+            _, lits_q = self._parse_with_fallback(
+                cleaned, table_to_cols, known_cols_set
+            )
+            return [(None, lit) for lit in sorted(self.filter_searchable_literals(lits_q))]
 
         try:
             tree = sqlglot.parse_one(quoted_sql, read="sqlite")
@@ -598,11 +635,19 @@ class SQLASTExtractor:
             return pairs
         except (
             sqlglot.errors.SqlglotError,
+            RecursionError,
             ValueError,
             TypeError,
             AttributeError,
             KeyError,
-        ):
+        ) as exc:
+            if isinstance(exc, RecursionError):
+                logger.warning(
+                    "Schema linking predicate AST parse failed (%s, max_paren_depth=%d): %s",
+                    type(exc).__name__,
+                    paren_depth,
+                    cleaned[:500],
+                )
             _, lits_q = self._parse_with_fallback(
                 cleaned, table_to_cols, known_cols_set
             )

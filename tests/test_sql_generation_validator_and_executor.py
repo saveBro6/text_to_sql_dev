@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from pathlib import Path
 
 import pytest
+import sqlglot
 
+from zaic_2026_datamate.ingestion.sql_utils import max_sql_paren_depth
 from zaic_2026_datamate.sql_generation.models import ExecutionResult
 from zaic_2026_datamate.sql_generation.sql_validator import (
     SQLValidator,
@@ -129,6 +132,86 @@ def test_sql_validator_catches_sqlglot_token_error() -> None:
         assert not res.is_valid
         assert res.issues
         assert "Lỗi cú pháp SQLite" in res.issues[0]
+
+
+def test_max_sql_paren_depth_ignores_literals_identifiers_and_comments() -> None:
+    assert max_sql_paren_depth('SELECT "a" FROM "t"') == 0
+    assert max_sql_paren_depth('SELECT COALESCE(ROUND(SUM("a"), 2), 0) FROM "t"') == 3
+    assert max_sql_paren_depth("SELECT " + "COALESCE(" * 40 + '"a"') == 40
+
+    tricky_sql = (
+        'SELECT COALESCE("col((1))", `col((2))`, [col((3))], '
+        "'text (((with ''escaped'' (((parens)))', "
+        "/* block comment (((((((( */ "
+        "-- line comment ((((((\n"
+        "'ok') FROM \"Orders\""
+    )
+    assert max_sql_paren_depth(tricky_sql) == 1
+    assert max_sql_paren_depth("SELECT 'unterminated ((((((") == 0
+    assert max_sql_paren_depth("SELECT /* unterminated ((((((") == 0
+
+
+def test_sql_validator_rejects_excessive_nesting_depth_pre_parse(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    validator = SQLValidator()
+    with pytest.raises(ValueError, match="max_paren_depth"):
+        SQLValidator(max_paren_depth=0)
+
+    nested_replace = '"name"'
+    for _ in range(60):
+        nested_replace = f"REPLACE({nested_replace}, 'á', 'a')"
+    replace_sql = f'SELECT {nested_replace} FROM "Orders"'
+
+    repetition_sql = "SELECT " + "COALESCE(" * 60 + '"amount"'
+
+    for sql, expected_token in [
+        (replace_sql, "REPLACE("),
+        (repetition_sql, "COALESCE("),
+    ]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            res = validator.validate(sql)
+        assert not res.is_valid
+        assert res.issues
+        assert "lồng nhau quá sâu" in res.issues[0]
+        assert any(
+            "nesting depth guardrail" in rec.message and expected_token in rec.message
+            for rec in caplog.records
+        )
+
+
+def test_sql_validator_catches_recursion_error(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Real sqlglot RecursionError when pre-parse threshold is raised above crash depth
+    permissive_validator = SQLValidator(max_paren_depth=100)
+    deep_expr = '"amount"'
+    for _ in range(60):
+        deep_expr = f"COALESCE({deep_expr}, 0)"
+    deep_sql = f'SELECT {deep_expr} FROM "Orders"'
+
+    with caplog.at_level(logging.WARNING):
+        res = permissive_validator.validate(deep_sql)
+    assert not res.is_valid
+    assert res.issues
+    assert "lồng nhau quá sâu" in res.issues[0]
+    assert any("RecursionError" in rec.message for rec in caplog.records)
+
+    # Defensive catch on simulated RecursionError even for shallow SQL
+    caplog.clear()
+
+    def _raise_recursion(*_args: object, **_kwargs: object) -> object:
+        raise RecursionError("simulated parser overflow")
+
+    monkeypatch.setattr(sqlglot, "parse", _raise_recursion)
+    with caplog.at_level(logging.WARNING):
+        res_mock = SQLValidator().validate('SELECT "id" FROM "Orders"')
+    assert not res_mock.is_valid
+    assert res_mock.issues
+    assert "lồng nhau quá sâu" in res_mock.issues[0]
+    assert any("RecursionError" in rec.message for rec in caplog.records)
 
 
 def test_sqlite_executor_readonly_columns_timeout_and_truncation(tmp_path: Path) -> None:

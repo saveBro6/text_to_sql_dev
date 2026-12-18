@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
+import pytest
 import sqlglot
 from sqlglot import exp
 
@@ -786,4 +788,66 @@ def test_format_schema_ddl_renders_projected_sample_rows_in_maximal_only() -> No
     assert "-- Sample rows" not in min_ddl
 
 
+def test_ast_extractor_and_post_processor_handle_deep_nesting_and_recursion_error(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extractor = SQLASTExtractor()
+    known_cols = {
+        "DanhSachHoaDon.Trạng thái",
+        "DanhSachHoaDon.Mã hóa đơn",
+    }
+
+    deep_expr = 'T1."Trạng thái"'
+    for _ in range(60):
+        deep_expr = f"REPLACE({deep_expr}, 'á', 'a')"
+    deep_sql = (
+        f"SELECT {deep_expr} "
+        f'FROM "DanhSachHoaDon" AS T1 '
+        f"WHERE T1.\"Trạng thái\" = 'Hoàn thành'"
+    )
+
+    with caplog.at_level(logging.WARNING):
+        fields, lits = extractor.parse_fields_and_literals(
+            deep_sql, known_columns=known_cols
+        )
+        pairs = extractor.extract_column_literal_pairs(
+            deep_sql, known_columns=known_cols
+        )
+        aliases = SchemaPostProcessor.extract_table_aliases(deep_sql)
+
+    assert "DanhSachHoaDon.Trạng thái" in fields
+    assert "Hoàn thành" in lits
+    assert (None, "Hoàn thành") in pairs
+    assert aliases["T1"] == "DanhSachHoaDon"
+    assert aliases["DanhSachHoaDon"] == "DanhSachHoaDon"
+    assert any("nesting depth" in rec.message for rec in caplog.records)
+
+    # Simulated RecursionError on shallow SQL must also fall back cleanly
+    caplog.clear()
+    shallow_sql = (
+        'SELECT T1."Trạng thái" FROM "DanhSachHoaDon" AS T1 '
+        "WHERE T1.\"Trạng thái\" = 'Hoàn thành'"
+    )
+
+    def _raise_recursion(*_args: object, **_kwargs: object) -> object:
+        raise RecursionError("simulated sqlglot overflow")
+
+    monkeypatch.setattr(sqlglot, "parse_one", _raise_recursion)
+    monkeypatch.setattr(sqlglot, "parse", _raise_recursion)
+
+    with caplog.at_level(logging.WARNING):
+        fb_fields, fb_lits = extractor.parse_fields_and_literals(
+            shallow_sql, known_columns=known_cols
+        )
+        fb_pairs = extractor.extract_column_literal_pairs(
+            shallow_sql, known_columns=known_cols
+        )
+        fb_aliases = SchemaPostProcessor.extract_table_aliases(shallow_sql)
+
+    assert "DanhSachHoaDon.Trạng thái" in fb_fields
+    assert "Hoàn thành" in fb_lits
+    assert (None, "Hoàn thành") in fb_pairs
+    assert fb_aliases["T1"] == "DanhSachHoaDon"
+    assert sum("RecursionError" in rec.message for rec in caplog.records) == 3
 

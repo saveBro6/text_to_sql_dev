@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import re
 
 import sqlglot
 from sqlglot import exp
 
+from zaic_2026_datamate.constants import DEFAULT_SQL_MAX_PAREN_DEPTH
+from zaic_2026_datamate.ingestion.sql_utils import max_sql_paren_depth
 from zaic_2026_datamate.sql_generation.models import (
     VALID_MODEL_ANSWER_TYPES,
     ParsedSQLOutput,
     ValidationResult,
 )
+
+logger = logging.getLogger(__name__)
 
 _OPEN_THINK_RE: re.Pattern[str] = re.compile(r"<think>", re.IGNORECASE)
 _CLOSE_THINK_RE: re.Pattern[str] = re.compile(r"</think>", re.IGNORECASE)
@@ -246,6 +251,18 @@ def parse_typed_sql_output(raw_output: str) -> ParsedSQLOutput:
 class SQLValidator:
     """Lightweight read-only SQLite syntax and safety validator using sqlglot."""
 
+    def __init__(
+        self,
+        *,
+        max_paren_depth: int = DEFAULT_SQL_MAX_PAREN_DEPTH,
+    ) -> None:
+        resolved_depth = int(max_paren_depth)
+        if resolved_depth < 1:
+            raise ValueError(
+                f"max_paren_depth must be >= 1, got {max_paren_depth!r}."
+            )
+        self.max_paren_depth = resolved_depth
+
     def validate(self, sql: str) -> ValidationResult:
         """Validate that ``sql`` is a single read-only SQLite SELECT/set-op query."""
         cleaned = strip_sql_fences_and_comments(sql)
@@ -255,9 +272,50 @@ class SQLValidator:
                 issues=["Câu truy vấn SQL bị rỗng."],
             )
 
+        paren_depth = max_sql_paren_depth(cleaned)
+        if paren_depth > self.max_paren_depth:
+            logger.warning(
+                "SQL rejected by nesting depth guardrail (max_paren_depth=%d > %d): %s",
+                paren_depth,
+                self.max_paren_depth,
+                cleaned[:500],
+            )
+            return ValidationResult(
+                is_valid=False,
+                issues=[
+                    (
+                        f"Lỗi cú pháp SQLite: Biểu thức SQL lồng nhau quá sâu "
+                        f"(độ sâu ngoặc {paren_depth} vượt ngưỡng {self.max_paren_depth}). "
+                        f"Hãy viết lại truy vấn đơn giản hơn, tránh lồng quá nhiều hàm liên tiếp."
+                    ),
+                ],
+            )
+
         try:
             parsed_statements = sqlglot.parse(cleaned, read="sqlite")
+        except RecursionError as exc:
+            logger.warning(
+                "SQL parse failed (%s, max_paren_depth=%d): %s",
+                type(exc).__name__,
+                paren_depth,
+                cleaned[:500],
+            )
+            return ValidationResult(
+                is_valid=False,
+                issues=[
+                    (
+                        "Lỗi cú pháp SQLite: Biểu thức SQL lồng nhau quá sâu vượt giới hạn phân tích cú pháp. "
+                        "Hãy viết lại truy vấn đơn giản hơn, tránh lồng quá nhiều hàm liên tiếp."
+                    ),
+                ],
+            )
         except sqlglot.errors.SqlglotError as exc:
+            logger.warning(
+                "SQL parse failed (%s, max_paren_depth=%d): %s",
+                type(exc).__name__,
+                paren_depth,
+                cleaned[:500],
+            )
             return ValidationResult(
                 is_valid=False,
                 issues=[f"Lỗi cú pháp SQLite: {exc}"],
