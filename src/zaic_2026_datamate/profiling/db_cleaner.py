@@ -3,6 +3,7 @@
 Cleans dirty Vietnamese SMB tabular values directly inside ingested SQLite databases:
 - Multi-format dates and datetimes -> ISO-8601 TEXT (YYYY-MM-DD / YYYY-MM-DD HH:MM:SS)
 - Multi-format VND currencies and formatted numbers -> INTEGER or REAL with updated SQLite affinity
+- Order status TEXT columns -> 4 canonical rulebook labels (hoàn thành, huỷ, trả hàng, đang giao)
 - Plain TEXT columns -> Unicode NFC normalized, trimmed, internal whitespace collapsed,
   case-only variants canonicalized by frequency (first-appearance tie-breaker),
   empty strings converted to NULL
@@ -17,14 +18,16 @@ import json
 import math
 import re
 import sqlite3
+import unicodedata
 from pathlib import Path
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 import polars as pl
 
 from zaic_2026_datamate.constants import (
     ACCOUNTING_DASH_ZERO_REGEX,
     ACCOUNTING_PARENTHESES_REGEX,
+    CANONICAL_ORDER_STATUS_LABELS,
     DASH_DATE_NO_YEAR_REGEX,
     DASH_DATE_REGEX,
     DATE_NAME_TOKENS,
@@ -38,6 +41,8 @@ from zaic_2026_datamate.constants import (
     DEFAULT_FFILL_MIN_ANCHOR_COLS,
     DEFAULT_FFILL_MIN_NULL_RATIO,
     DEFAULT_FFILL_MIN_TABLE_ROWS,
+    DEFAULT_STATUS_CLEAN_MAX_DISTINCT,
+    DEFAULT_STATUS_CLEAN_MIN_CATEGORIES,
     DEFAULT_SUBTOTAL_CORE_COL_MIN_RATIO,
     DEFAULT_SUBTOTAL_MAX_REMOVAL_RATIO,
     DEFAULT_SUBTOTAL_MIN_CORE_COLS,
@@ -58,6 +63,10 @@ from zaic_2026_datamate.constants import (
     MAX_SAFE_INT_DIGITS,
     MONETARY_MULTIPLE_MODULO,
     NULL_SENTINEL_STRINGS,
+    ORDER_STATUS_CANCELLED_REGEX,
+    ORDER_STATUS_COMPLETED_REGEX,
+    ORDER_STATUS_RETURNED_REGEX,
+    ORDER_STATUS_SHIPPING_REGEX,
     PERCENT_STRING_REGEX,
     PLAIN_NUMBER_REGEX,
     SCALED_BILLION_TY_REGEX,
@@ -70,6 +79,7 @@ from zaic_2026_datamate.constants import (
     STANDARD_THOUSAND_SEPARATOR_REGEX,
     SUBTOTAL_LABEL_REGEX,
     TABLE_YEAR_REGEX,
+    VIEW_FROM_REGEX,
     VN_DATE_ABBR_REGEX,
     VN_DATE_FULL_REGEX,
     VN_DATE_WEEKDAY_REGEX,
@@ -95,6 +105,12 @@ _SLASH_OR_DASH_PAIR_RE = re.compile(
     r"(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$",
     re.IGNORECASE,
 )
+_STATUS_DELIM_RE = re.compile(r"[_\-/]+")
+_MULTI_SPACE_RE = re.compile(r"\s+")
+_RULEBOOK_STATUS_LINE_RE = re.compile(r"tr[aạ]ng\s*th[aá]i\s*[dđ][oơ]n", re.IGNORECASE)
+_MARKDOWN_BOLD_TOKEN_RE = re.compile(r"\*\*([^*]+)\*\*")
+
+OrderStatusCategory = Literal["completed", "cancelled", "returned", "shipping"]
 
 
 class ColumnCleanResult(TypedDict):
@@ -132,6 +148,131 @@ class DatabaseCleanReport(TypedDict):
     blank_rows_removed: int
     forward_filled_cells: int
     tables: dict[str, TableCleanReport]
+
+
+def _fold_status_key(val: str) -> str:
+    """Fold a raw status string to accent-free, delimiter-normalized lowercase ASCII."""
+    s = unicodedata.normalize("NFC", val).strip().lower()
+    s = s.strip(".,;:!?-_()[]")
+    s = s.replace("đ", "d")
+    s = unicodedata.normalize("NFD", s)
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = _STATUS_DELIM_RE.sub(" ", s)
+    return _MULTI_SPACE_RE.sub(" ", s).strip()
+
+
+def classify_order_status_category(val: str) -> OrderStatusCategory | None:
+    """Classify a raw status literal into one of the four canonical order status categories.
+
+    Evaluates anchored whole-string patterns in strict priority order
+    (cancelled -> returned -> shipping -> completed) so negative/failed-delivery
+    phrases never collide with positive delivery or completion tokens.
+    """
+    folded = _fold_status_key(val)
+    if not folded:
+        return None
+    if ORDER_STATUS_CANCELLED_REGEX.match(folded):
+        return "cancelled"
+    if ORDER_STATUS_RETURNED_REGEX.match(folded):
+        return "returned"
+    if ORDER_STATUS_SHIPPING_REGEX.match(folded):
+        return "shipping"
+    if ORDER_STATUS_COMPLETED_REGEX.match(folded):
+        return "completed"
+    return None
+
+
+def resolve_canonical_status_labels(
+    rulebook_path: str | Path | None = None,
+) -> dict[str, str]:
+    """Resolve canonical order status surface labels from a split rulebook when available.
+
+    Falls back to ``CANONICAL_ORDER_STATUS_LABELS`` for any category not explicitly
+    declared in ``rulebook_path`` or when ``rulebook_path`` is omitted/unreadable.
+    """
+    labels = dict(CANONICAL_ORDER_STATUS_LABELS)
+    if not rulebook_path:
+        return labels
+
+    path = Path(rulebook_path)
+    if not path.is_file():
+        return labels
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return labels
+
+    for raw_line in text.splitlines():
+        line = unicodedata.normalize("NFC", raw_line)
+        if not _RULEBOOK_STATUS_LINE_RE.search(line):
+            continue
+        bold_tokens = _MARKDOWN_BOLD_TOKEN_RE.findall(line)
+        if not bold_tokens:
+            continue
+
+        resolved_on_line: dict[str, str] = {}
+        for token in bold_tokens:
+            clean_token = _MULTI_SPACE_RE.sub(
+                " ", unicodedata.normalize("NFC", token).strip()
+            ).lower()
+            if not clean_token:
+                continue
+            category = classify_order_status_category(clean_token)
+            if category is not None and category not in resolved_on_line:
+                resolved_on_line[category] = clean_token
+
+        if len(resolved_on_line) >= DEFAULT_STATUS_CLEAN_MIN_CATEGORIES:
+            labels.update(resolved_on_line)
+            break
+
+    return labels
+
+
+def _evaluate_status_value_counts(
+    value_counts: dict[str, int],
+    min_parse_ratio: float = DEFAULT_CLEAN_MIN_PARSE_RATIO,
+    max_distinct: int = DEFAULT_STATUS_CLEAN_MAX_DISTINCT,
+    min_categories: int = DEFAULT_STATUS_CLEAN_MIN_CATEGORIES,
+) -> tuple[bool, dict[str, OrderStatusCategory]]:
+    """Evaluate value-based eligibility gates for order status column normalization.
+
+    Requires:
+      1. Bounded folded distinct cardinality (``2 <= distinct_folded <= max_distinct``).
+      2. At least ``min_categories`` distinct canonical order status categories matched.
+      3. Matched row coverage ``>= min_parse_ratio`` over non-sentinel effective rows.
+    """
+    effective_counts = {
+        raw: cnt
+        for raw, cnt in value_counts.items()
+        if raw and raw.lower() not in NULL_SENTINEL_STRINGS and cnt > 0
+    }
+    if not effective_counts:
+        return False, {}
+
+    distinct_folded = {_fold_status_key(k) or k.lower() for k in effective_counts}
+    if not (2 <= len(distinct_folded) <= max_distinct):
+        return False, {}
+
+    total_rows = 0
+    mapped_rows = 0
+    matched_categories: set[OrderStatusCategory] = set()
+    raw_to_cat: dict[str, OrderStatusCategory] = {}
+
+    for raw_val, cnt in effective_counts.items():
+        total_rows += cnt
+        category = classify_order_status_category(raw_val)
+        if category is not None:
+            mapped_rows += cnt
+            matched_categories.add(category)
+            raw_to_cat[raw_val] = category
+
+    if len(matched_categories) < min_categories:
+        return False, {}
+    if total_rows == 0 or (mapped_rows / total_rows) < min_parse_ratio:
+        return False, {}
+
+    return True, raw_to_cat
 
 
 def _canonicalize_text_series(series: pl.Series) -> pl.Series:
@@ -812,7 +953,7 @@ def _build_numeric_parse_expr(col: pl.Expr, convention: str) -> pl.Expr:
 
 
 class DatabaseCleaner:
-    """In-place SQLite cleaner normalizing dates, currencies, numbers, and text."""
+    """In-place SQLite cleaner normalizing dates, currencies, numbers, statuses, and text."""
 
     def __init__(
         self,
@@ -820,6 +961,7 @@ class DatabaseCleaner:
         min_parse_ratio: float = DEFAULT_CLEAN_MIN_PARSE_RATIO,
         precheck_ratio: float = DEFAULT_CLEAN_PRECHECK_RATIO,
         sample_size: int = DEFAULT_CLEAN_SAMPLE_SIZE,
+        rulebook_path: str | Path | None = None,
     ) -> None:
         """Initialize DatabaseCleaner.
 
@@ -828,11 +970,14 @@ class DatabaseCleaner:
             min_parse_ratio: Minimum full-column parse success ratio required to mutate a column.
             precheck_ratio: Minimum sampled pattern ratio to trigger full-column parsing.
             sample_size: Number of stratified unique values inspected during pattern pre-check.
+            rulebook_path: Optional split rulebook.md path for resolving canonical status spelling.
         """
         self.db_path = Path(db_path)
         self.min_parse_ratio = min_parse_ratio
         self.precheck_ratio = precheck_ratio
         self.sample_size = sample_size
+        self.rulebook_path = Path(rulebook_path) if rulebook_path else None
+        self.status_labels = resolve_canonical_status_labels(self.rulebook_path)
 
     def clean(self) -> DatabaseCleanReport:
         """Clean all base tables in-place while preserving unified VIEWs."""
@@ -858,6 +1003,13 @@ class DatabaseCleaner:
                 (name, sql) for name, sql in cur.fetchall() if sql
             ]
 
+            partition_groups = self._extract_view_partition_groups(
+                table_names, saved_views
+            )
+            eligible_status_by_tbl, denied_status_by_tbl = (
+                self._resolve_partition_group_status_columns(conn, partition_groups)
+            )
+
             tables_report: dict[str, TableCleanReport] = {}
             modified_tables: dict[str, tuple[pl.DataFrame, dict[str, str]]] = {}
             total_cols_cleaned = 0
@@ -875,7 +1027,13 @@ class DatabaseCleaner:
                     subtotal_removed,
                     blank_removed,
                     ffill_cells,
-                ) = self._clean_dataframe(df, orig_types, table_name=tbl_name)
+                ) = self._clean_dataframe(
+                    df,
+                    orig_types,
+                    table_name=tbl_name,
+                    eligible_status_cols=eligible_status_by_tbl.get(tbl_name),
+                    denied_status_cols=denied_status_by_tbl.get(tbl_name),
+                )
 
                 rebuilt = table_modified and df.width > 0
                 if rebuilt:
@@ -939,11 +1097,97 @@ class DatabaseCleaner:
                 orient="row",
             )
 
+    @staticmethod
+    def _extract_view_partition_groups(
+        table_names: list[str],
+        saved_views: list[tuple[str, str]],
+    ) -> dict[str, list[str]]:
+        """Map each unified VIEW name to its ordered list of >= 2 source partition tables."""
+        table_set = set(table_names)
+        groups: dict[str, list[str]] = {}
+        for view_name, view_sql in saved_views:
+            sources: list[str] = []
+            for match in VIEW_FROM_REGEX.findall(view_sql):
+                raw_name = (
+                    match[0].replace('""', '"')
+                    if match[0]
+                    else (match[1] or match[2] or match[3])
+                )
+                if raw_name and raw_name in table_set and raw_name not in sources:
+                    sources.append(raw_name)
+            if len(sources) >= 2:
+                groups[view_name] = sources
+        return groups
+
+    def _resolve_partition_group_status_columns(
+        self,
+        conn: sqlite3.Connection,
+        partition_groups: dict[str, list[str]],
+    ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        """Pre-evaluate order status column eligibility across unified VIEW partition groups.
+
+        Aggregating value counts across all sibling partitions guarantees consistent
+        normalization even when an individual partition (e.g., a single quiet month)
+        contains only one status value.
+        """
+        eligible_by_table: dict[str, set[str]] = {}
+        denied_by_table: dict[str, set[str]] = {}
+        if not partition_groups:
+            return eligible_by_table, denied_by_table
+
+        cur = conn.cursor()
+        for member_tables in partition_groups.values():
+            col_counts: dict[str, dict[str, int]] = {}
+            col_tables: dict[str, list[str]] = {}
+
+            for tbl_name in member_tables:
+                orig_types = self._get_sqlite_column_types(conn, tbl_name)
+                quoted_tbl = quote_ident(tbl_name)
+                for col_name, sql_type in orig_types.items():
+                    if sql_type in ("INTEGER", "REAL"):
+                        continue
+                    col_tables.setdefault(col_name, []).append(tbl_name)
+                    quoted_col = quote_ident(col_name)
+                    try:
+                        cur.execute(
+                            f"SELECT {quoted_col}, COUNT(*) FROM {quoted_tbl} "
+                            f"WHERE {quoted_col} IS NOT NULL GROUP BY {quoted_col};"
+                        )
+                    except sqlite3.Error:
+                        continue
+                    counts = col_counts.setdefault(col_name, {})
+                    for raw_val, cnt in cur.fetchall():
+                        if raw_val is None or not cnt:
+                            continue
+                        norm_val = unicodedata.normalize("NFC", str(raw_val)).strip()
+                        if not norm_val or norm_val.lower() in NULL_SENTINEL_STRINGS:
+                            continue
+                        counts[norm_val] = counts.get(norm_val, 0) + int(cnt)
+
+            for col_name, tbl_list in col_tables.items():
+                counts = col_counts.get(col_name, {})
+                sample_keys = list(counts.keys())[: self.sample_size]
+                if is_json_sample(sample_keys) or is_percent_sample(sample_keys):
+                    eligible = False
+                else:
+                    eligible, _ = _evaluate_status_value_counts(
+                        counts,
+                        min_parse_ratio=self.min_parse_ratio,
+                    )
+
+                target_map = eligible_by_table if eligible else denied_by_table
+                for tbl_name in tbl_list:
+                    target_map.setdefault(tbl_name, set()).add(col_name)
+
+        return eligible_by_table, denied_by_table
+
     def _clean_dataframe(
         self,
         df: pl.DataFrame,
         orig_sqlite_types: dict[str, str],
         table_name: str = "",
+        eligible_status_cols: set[str] | None = None,
+        denied_status_cols: set[str] | None = None,
     ) -> tuple[pl.DataFrame, dict[str, ColumnCleanResult], bool, int, int, int]:
         """Clean columns, drop blank/subtotal rows, forward-fill grouped headers, and report changes."""
         new_series_list: list[pl.Series] = []
@@ -953,8 +1197,21 @@ class DatabaseCleaner:
         for col_name in df.columns:
             orig_series = df[col_name]
             orig_sql_type = orig_sqlite_types.get(col_name, "TEXT")
+            force_status_eligible = bool(
+                eligible_status_cols and col_name in eligible_status_cols
+            )
+            force_status_denied = bool(
+                not force_status_eligible
+                and denied_status_cols
+                and col_name in denied_status_cols
+            )
             cleaned_series, report = self._clean_single_column(
-                orig_series, col_name, orig_sql_type, table_name=table_name
+                orig_series,
+                col_name,
+                orig_sql_type,
+                table_name=table_name,
+                force_status_eligible=force_status_eligible,
+                force_status_denied=force_status_denied,
             )
             new_series_list.append(cleaned_series.alias(col_name))
             col_reports[col_name] = report
@@ -1232,8 +1489,10 @@ class DatabaseCleaner:
         col_name: str,
         orig_sqlite_type: str,
         table_name: str = "",
+        force_status_eligible: bool = False,
+        force_status_denied: bool = False,
     ) -> tuple[pl.Series, ColumnCleanResult]:
-        """Clean a single Polars Series according to date, numeric/currency, and text rules."""
+        """Clean a single Polars Series according to date, numeric/currency, status, and text rules."""
         # Empty table or all-null column: keep as-is
         if series.len() == 0 or series.null_count() == series.len():
             return series, {
@@ -1334,7 +1593,19 @@ class DatabaseCleaner:
         if num_res is not None:
             return num_res
 
-        # 3. Regular TEXT column (NFC + trim + collapse whitespace + case canonicalization)
+        # 3. Try Order Status Canonicalization (4 canonical rulebook labels)
+        status_res = self._try_clean_status_column(
+            raw_str=raw_str,
+            normalized=normalized,
+            col_name=col_name,
+            orig_sqlite_type=orig_sqlite_type,
+            force_eligible=force_status_eligible,
+            force_denied=force_status_denied,
+        )
+        if status_res is not None:
+            return status_res
+
+        # 4. Regular TEXT column (NFC + trim + collapse whitespace + case canonicalization)
         canonical = _canonicalize_text_series(normalized)
         text_changed = not raw_str.equals(canonical, null_equal=True)
         return canonical, {
@@ -1666,6 +1937,91 @@ class DatabaseCleaner:
             "modified": True,
         }
 
+    def _try_clean_status_column(
+        self,
+        raw_str: pl.Series,
+        normalized: pl.Series,
+        col_name: str,
+        orig_sqlite_type: str,
+        force_eligible: bool = False,
+        force_denied: bool = False,
+    ) -> tuple[pl.Series, ColumnCleanResult] | None:
+        """Normalize an order status TEXT column to canonical rulebook labels.
+
+        Preserves any unrecognized non-sentinel values verbatim (never converting
+        unknown statuses to NULL) and guarantees strict idempotency on repeated runs.
+        """
+        if force_denied:
+            return None
+
+        non_null = normalized.drop_nulls()
+        if non_null.len() == 0:
+            return None
+
+        vc_df = non_null.value_counts()
+        raw_counts: dict[str, int] = dict(
+            zip(
+                vc_df[non_null.name].to_list(),
+                vc_df["count"].to_list(),
+                strict=True,
+            )
+        )
+        effective_counts = {
+            k: int(v)
+            for k, v in raw_counts.items()
+            if k and k.lower() not in NULL_SENTINEL_STRINGS and int(v) > 0
+        }
+        if not effective_counts:
+            return None
+
+        if force_eligible:
+            raw_to_cat: dict[str, OrderStatusCategory] = {}
+            for raw_val in effective_counts:
+                cat = classify_order_status_category(raw_val)
+                if cat is not None:
+                    raw_to_cat[raw_val] = cat
+            if not raw_to_cat:
+                return None
+        else:
+            eligible, raw_to_cat = _evaluate_status_value_counts(
+                effective_counts,
+                min_parse_ratio=self.min_parse_ratio,
+            )
+            if not eligible or not raw_to_cat:
+                return None
+
+        value_map: dict[str, str] = {
+            raw_val: self.status_labels[cat] for raw_val, cat in raw_to_cat.items()
+        }
+        sentinel_list = list(NULL_SENTINEL_STRINGS)
+
+        mapped = pl.DataFrame({"s": normalized}).select(
+            pl.when(
+                pl.col("s").is_not_null()
+                & pl.col("s").str.to_lowercase().is_in(sentinel_list)
+            )
+            .then(None)
+            .otherwise(pl.col("s").replace(value_map))
+            .alias("s")
+        )["s"]
+        final_series = _canonicalize_text_series(mapped)
+
+        parsed_count = sum(effective_counts[k] for k in raw_to_cat)
+        values_changed = not raw_str.equals(final_series, null_equal=True)
+        affinity_changed = orig_sqlite_type != "TEXT"
+        modified = values_changed or affinity_changed
+
+        return final_series, {
+            "col_name": col_name,
+            "original_sqlite_type": orig_sqlite_type,
+            "new_sqlite_type": "TEXT",
+            "cleaned_from": "ORDER_STATUS" if modified else None,
+            "target_format": "TEXT",
+            "parsed_count": parsed_count,
+            "unparsed_count": 0,
+            "modified": modified,
+        }
+
     @staticmethod
     def _apply_atomic_rebuilds(
         conn: sqlite3.Connection,
@@ -1716,6 +2072,7 @@ def clean_database(
     min_parse_ratio: float = DEFAULT_CLEAN_MIN_PARSE_RATIO,
     precheck_ratio: float = DEFAULT_CLEAN_PRECHECK_RATIO,
     sample_size: int = DEFAULT_CLEAN_SAMPLE_SIZE,
+    rulebook_path: str | Path | None = None,
 ) -> DatabaseCleanReport:
     """Convenience entrypoint to clean a SQLite database in-place."""
     cleaner = DatabaseCleaner(
@@ -1723,5 +2080,6 @@ def clean_database(
         min_parse_ratio=min_parse_ratio,
         precheck_ratio=precheck_ratio,
         sample_size=sample_size,
+        rulebook_path=rulebook_path,
     )
     return cleaner.clean()

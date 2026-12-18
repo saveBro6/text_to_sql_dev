@@ -4,8 +4,11 @@ from zaic_2026_datamate.profiling.db_cleaner import (
     ColumnCleanResult,
     DatabaseCleaner,
     DatabaseCleanReport,
+    OrderStatusCategory,
     TableCleanReport,
+    classify_order_status_category,
     clean_database,
+    resolve_canonical_status_labels,
 )
 from zaic_2026_datamate.profiling.maximal_composer import (
     JoinDirection,
@@ -70,6 +73,7 @@ __all__ = [
     "JoinDirection",
     "JoinRef",
     "LLMEngineProtocol",
+    "OrderStatusCategory",
     "ProcessedColumnMetadata",
     "ProfileLLMSummarizer",
     "ProfilingOrchestrator",
@@ -84,6 +88,7 @@ __all__ = [
     "ValueMatch",
     "build_join_index",
     "build_table_context",
+    "classify_order_status_category",
     "clean_database",
     "clear_embedder_cache",
     "compose_maximal_profile",
@@ -96,4 +101,5 @@ __all__ = [
     "profile_split",
     "profile_split_calendar",
     "resolve_biz_dir",
+    "resolve_canonical_status_labels",
 ]

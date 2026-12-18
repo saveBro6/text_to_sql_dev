@@ -581,6 +581,7 @@ class ProfilingOrchestrator:
             db_path=db_path,
             clean_db=self.clean_db,
             calendar_path=self.calendar_path,
+            rulebook_path=self.rulebook_path,
         )
         raw_profile = raw_profiler.profile_database()
         self.raw_profile = raw_profile

@@ -147,6 +147,7 @@ class RawDatabaseProfiler:
         max_sample_values: int = DEFAULT_MAX_SAMPLE_VALUES,
         skip_calendar_table: bool = False,
         calendar_path: str | Path | None = None,
+        rulebook_path: str | Path | None = None,
     ) -> None:
         """Initialize the profiler with cleaning and join discovery configuration.
 
@@ -166,6 +167,8 @@ class RawDatabaseProfiler:
             max_sample_values: Maximum deterministic sample values retained per column.
             skip_calendar_table: Whether to skip table 'calendar' if present in the database.
             calendar_path: Optional path to calendar.csv if not already ingested into SQLite.
+            rulebook_path: Optional split rulebook.md path passed to DatabaseCleaner for
+                canonical status label resolution.
         """
         self.db_path = Path(db_path) if db_path else Path("")
         self.clean_db = clean_db
@@ -180,6 +183,7 @@ class RawDatabaseProfiler:
         self.max_sample_values = max_sample_values
         self.skip_calendar_table = skip_calendar_table
         self.calendar_path = Path(calendar_path).resolve() if calendar_path else None
+        self.rulebook_path = Path(rulebook_path).resolve() if rulebook_path else None
 
     def profile_database(self) -> DatabaseProfile:
         """Clean (optional) and profile all tables, views, and join candidates in the database."""
@@ -189,6 +193,7 @@ class RawDatabaseProfiler:
                 cleaner = DatabaseCleaner(
                     db_path=self.db_path,
                     min_parse_ratio=self.clean_min_parse_ratio,
+                    rulebook_path=self.rulebook_path,
                 )
                 cleaning_report = cleaner.clean()
 

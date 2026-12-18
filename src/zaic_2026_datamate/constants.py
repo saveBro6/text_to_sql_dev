@@ -33,6 +33,48 @@ DEFAULT_FFILL_LOCKSTEP_EQ_RATIO: float = 0.99
 DEFAULT_FFILL_DETAIL_NON_NULL_RATIO: float = 0.95
 DEFAULT_FFILL_MIN_ANCHOR_COLS: int = 2
 DEFAULT_FFILL_INT_ID_MIN_UNIQUE_RATIO: float = 0.50
+DEFAULT_STATUS_CLEAN_MAX_DISTINCT: int = 32
+DEFAULT_STATUS_CLEAN_MIN_CATEGORIES: int = 2
+CANONICAL_ORDER_STATUS_LABELS: dict[str, str] = {
+    "completed": "hoàn thành",
+    "cancelled": "huỷ",
+    "returned": "trả hàng",
+    "shipping": "đang giao",
+}
+ORDER_STATUS_CANCELLED_REGEX: re.Pattern[str] = re.compile(
+    r"^(?:"
+    r"(?:da\s+|bi\s+|khach\s+|shop\s+|cua\s+hang\s+|don\s+)?huy(?:\s+(?:don(?:\s+hang)?|bo|hang|phieu|hoa\s+don|giao))?"
+    r"|khong\s+giao\s+duoc"
+    r"|giao\s+(?:khong\s+thanh\s+cong|that\s+bai|loi|khong\s+duoc)"
+    r"|khong\s+thanh\s+cong|that\s+bai"
+    r"|(?:khach\s+)?(?:tu\s+choi(?:\s+nhan(?:\s+hang)?)?|khong\s+nhan(?:\s+hang)?|boo?m(?:\s+hang)?)"
+    r"|cancel(?:led|ed|ing)?(?:\s+order)?|void(?:ed)?|abort(?:ed)?|reject(?:ed)?|failed(?:\s+delivery)?|delivery\s+failed|undelivered|undeliverable"
+    r")$"
+)
+ORDER_STATUS_RETURNED_REGEX: re.Pattern[str] = re.compile(
+    r"^(?:"
+    r"(?:da\s+|khach\s+)?(?:tra\s+hang(?:\s+mot\s+phan)?|tra\s+lai|doi\s+tra(?:\s+hang)?|hoan\s+tra(?:\s+hang)?|hoan\s+hang|tra\s+ve|tra\s+mot\s+phan|hoan\s+mot\s+phan)"
+    r"|hang\s+(?:tra\s+ve|bi\s+tra|hoan(?:\s+ve)?|tra\s+lai)"
+    r"|return(?:ed)?(?:\s+(?:order|item|goods|partial|partially))?|partial(?:ly)?\s+return(?:ed)?|refund(?:ed)?|exchange(?:d)?"
+    r")$"
+)
+ORDER_STATUS_SHIPPING_REGEX: re.Pattern[str] = re.compile(
+    r"^(?:"
+    r"dang\s+(?:giao(?:\s+(?:hang|dich))?|van\s+chuyen|gui(?:\s+hang)?|xu\s+ly|chuyen(?:\s+hang)?|ship|dong\s+goi|chuan\s+bi(?:\s+hang)?|di\s+giao)"
+    r"|(?:cho|chua)\s+(?:giao(?:\s+hang)?|lay(?:\s+hang)?|xu\s+ly|van\s+chuyen|ship|xac\s+nhan|nhan(?:\s+hang)?)"
+    r"|shipping|in\s+transit|delivering|out\s+for\s+delivery|on\s+delivery|pending(?:\s+delivery)?|processing|in\s+progress|dispatched|awaiting\s+(?:delivery|shipment|pickup)|to\s+(?:ship|deliver)"
+    r")$"
+)
+ORDER_STATUS_COMPLETED_REGEX: re.Pattern[str] = re.compile(
+    r"^(?:"
+    r"(?:da\s+)?(?:hoan\s+thanh|hoan\s+tat)(?:\s+don(?:\s+hang)?)?"
+    r"|(?:giao(?:\s+hang)?\s+)?thanh\s+cong"
+    r"|(?:da\s+)?xong(?:\s+don)?"
+    r"|da\s+(?:giao(?:\s+hang)?|lay(?:\s+hang)?|nhan(?:\s+hang)?|hoan\s+thien)"
+    r"|ok"
+    r"|complete(?:d)?|done|finish(?:ed)?|deliver(?:ed)?|success(?:ful|fully|ed)?|fulfill(?:ed)?"
+    r")$"
+)
 SUBTOTAL_LABEL_REGEX: re.Pattern[str] = re.compile(
     r"(?i)^(?:"
     r"tổng(?:\s+(?:cộng|tháng|quý|năm|tuần|ngày|tiền|doanh\s+thu|chi\s+phí|hợp))?"
@@ -284,7 +326,7 @@ VALUE_INDEX_SKIP_SQLITE_TYPES: frozenset[str] = frozenset({
 
 # Profiling orchestration defaults
 DEFAULT_PROFILE_CACHE_DIR: Path = Path("/tmp/zaic_profile")
-PROFILE_CACHE_FORMAT_VERSION: int = 1
+PROFILE_CACHE_FORMAT_VERSION: int = 2
 
 # Schema linking defaults
 VALID_SCHEMA_LINKING_CASES: tuple[str, ...] = ("a", "b", "c", "d", "e")
@@ -394,6 +436,7 @@ Hãy rà soát lại các cột trong DDL chính và mục các cột khác củ
 __all__ = [
     "ACCOUNTING_DASH_ZERO_REGEX",
     "ACCOUNTING_PARENTHESES_REGEX",
+    "CANONICAL_ORDER_STATUS_LABELS",
     "DASH_DATE_REGEX",
     "DATA_INSTRUCTION_SEPARATION_DIRECTIVE",
     "DATE_FORMATS",
@@ -464,6 +507,8 @@ __all__ = [
     "DEFAULT_SQL_TIMEOUT_SECONDS",
     "DEFAULT_SQL_TOP_K",
     "DEFAULT_SQL_TOP_P",
+    "DEFAULT_STATUS_CLEAN_MAX_DISTINCT",
+    "DEFAULT_STATUS_CLEAN_MIN_CATEGORIES",
     "DEFAULT_SUBMISSION_PATH",
     "DEFAULT_SUBTOTAL_CORE_COL_MIN_RATIO",
     "DEFAULT_SUBTOTAL_MAX_REMOVAL_RATIO",
@@ -502,6 +547,10 @@ __all__ = [
     "MONETARY_MULTIPLE_MODULO",
     "MONETARY_MULTIPLE_RATIO_THRESHOLD",
     "NULL_SENTINEL_STRINGS",
+    "ORDER_STATUS_CANCELLED_REGEX",
+    "ORDER_STATUS_COMPLETED_REGEX",
+    "ORDER_STATUS_RETURNED_REGEX",
+    "ORDER_STATUS_SHIPPING_REGEX",
     "PERCENT_STRING_REGEX",
     "PLAIN_NUMBER_REGEX",
     "PROFILE_CACHE_FORMAT_VERSION",

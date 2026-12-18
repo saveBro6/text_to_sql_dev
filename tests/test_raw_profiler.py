@@ -14,8 +14,10 @@ from zaic_2026_datamate.ingestion.sqlite_sink import write_tables_to_sqlite
 from zaic_2026_datamate.profiling import (
     DatabaseCleaner,
     RawDatabaseProfiler,
+    classify_order_status_category,
     clean_database,
     profile_calendar_csv,
+    resolve_canonical_status_labels,
 )
 
 
@@ -904,6 +906,424 @@ def test_clean_collapses_internal_whitespace_and_canonicalizes_case_variants(
     second = clean_database(db_path)
     assert second["tables_rebuilt"] == 0
     assert second["columns_cleaned"] == 0
+
+
+def test_clean_normalizes_order_status_variants_and_idempotency(
+    tmp_path: Path,
+) -> None:
+    """Verify Vietnamese/English/unaccented order status variants map to 4 rulebook labels idempotently."""
+    raw_statuses = [
+        "Đã hoàn thành",
+        "Thành công",
+        "đã lấy",
+        "xong",
+        "ok",
+        "Đã giao",
+        "completed",
+        "hoan thanh.",
+        "Đã hủy",
+        "Đã huỷ",
+        "hủy đơn",
+        "khách hủy",
+        "Không giao được",
+        "cancel",
+        "cancelled",
+        "da huy",
+        "Trả hàng",
+        "Đã hoàn hàng",
+        "Đổi trả",
+        "hàng trả về",
+        "trả lại",
+        "returned",
+        "Đang giao",
+        "Đang giao dịch",
+        "Đang xử lý",
+        "Đang vận chuyển",
+        "đang gửi",
+        "Chờ giao",
+        "shipping",
+        "N/A",
+        None,
+    ]
+    expected = (
+        ["hoàn thành"] * 8
+        + ["huỷ"] * 8
+        + ["trả hàng"] * 6
+        + ["đang giao"] * 7
+        + [None, None]
+    )
+    df = pl.DataFrame(
+        {
+            "order_id": [f"ORD{i:03d}" for i in range(len(raw_statuses))],
+            "KetQua": raw_statuses,
+        }
+    )
+    db_path = _make_db(
+        tmp_path,
+        "status_variants",
+        {"ban_hang": df},
+        create_views=False,
+    )
+
+    report = clean_database(db_path)
+    col_rep = report["tables"]["ban_hang"]["columns"]["KetQua"]
+    assert col_rep["modified"] is True
+    assert col_rep["cleaned_from"] == "ORDER_STATUS"
+    assert col_rep["parsed_count"] == 29
+    assert col_rep["unparsed_count"] == 0
+
+    conn = sqlite3.connect(db_path)
+    try:
+        actual = [
+            row[0]
+            for row in conn.execute('SELECT "KetQua" FROM "ban_hang"').fetchall()
+        ]
+    finally:
+        conn.close()
+
+    assert actual == expected
+
+    # Second pass must be strictly idempotent
+    second = clean_database(db_path)
+    assert second["tables_rebuilt"] == 0
+    assert second["columns_cleaned"] == 0
+    assert second["tables"]["ban_hang"]["columns"]["KetQua"]["cleaned_from"] is None
+
+
+def test_clean_order_status_consistent_across_unified_view_partitions(
+    tmp_path: Path,
+) -> None:
+    """Verify a single-value partition table still normalizes consistently with sibling VIEW partitions."""
+    df_jan = pl.DataFrame(
+        {
+            "ma_don": ["D1", "D2", "D3", "D4"],
+            "trang_thai": ["xong", "hủy", "trả hàng", "Đang xử lý"],
+            "tien": [100000, 50000, 20000, 30000],
+        }
+    )
+    df_feb = pl.DataFrame(
+        {
+            "ma_don": ["D5", "D6", "D7"],
+            "trang_thai": ["xong", "xong", "xong"],
+            "tien": [120000, 80000, 90000],
+        }
+    )
+    db_path = _make_db(
+        tmp_path,
+        "partitioned_status",
+        {"DonHang_T01_2025": df_jan, "DonHang_T02_2025": df_feb},
+        create_views=True,
+    )
+
+    profiler = RawDatabaseProfiler(db_path=db_path, clean_db=True)
+    profile = profiler.profile_database()
+
+    assert "DonHang" in profile["tables"]
+    view_col = profile["tables"]["DonHang"]["columns"]["trang_thai"]
+    assert view_col["cleaned_from"] == "ORDER_STATUS"
+    assert set(view_col["top_10_samples"].keys()) == {
+        "hoàn thành",
+        "huỷ",
+        "trả hàng",
+        "đang giao",
+    }
+
+    conn = sqlite3.connect(db_path)
+    try:
+        feb_vals = [
+            row[0]
+            for row in conn.execute(
+                'SELECT "trang_thai" FROM "DonHang_T02_2025"'
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+    assert feb_vals == ["hoàn thành", "hoàn thành", "hoàn thành"]
+
+    # Second pass must be idempotent
+    second = clean_database(db_path)
+    assert second["tables_rebuilt"] == 0
+
+
+def test_clean_order_status_with_subtotals_and_grouped_forward_fill(
+    tmp_path: Path,
+) -> None:
+    """Verify status normalization composes cleanly with subtotal removal and grouped forward-fill."""
+    df = pl.DataFrame(
+        {
+            "order_id": [
+                "ORD1",
+                None,
+                "ORD2",
+                None,
+                "ORD3",
+                None,
+                "ORD4",
+                None,
+                "ORD5",
+                None,
+                None,
+            ],
+            "order_date": [
+                "01/07/2025",
+                None,
+                "02/07/2025",
+                None,
+                "03/07/2025",
+                None,
+                "04/07/2025",
+                None,
+                "05/07/2025",
+                None,
+                None,
+            ],
+            "status": [
+                "đã lấy",
+                None,
+                "Không giao được",
+                None,
+                "Đổi trả",
+                None,
+                "Đang giao dịch",
+                None,
+                "Thành công",
+                None,
+                None,
+            ],
+            "item": [
+                "SP1",
+                "SP2",
+                "SP3",
+                "SP4",
+                "SP5",
+                "SP6",
+                "SP7",
+                "SP8",
+                "SP9",
+                "SP10",
+                "TỔNG CỘNG",
+            ],
+            "unit": ["cái"] * 10 + [None],
+            "qty": [1, 2, 1, 1, 2, 1, 1, 3, 2, 1, None],
+            "sku": [f"SKU{i:02d}" for i in range(1, 11)] + [None],
+            "amount": [100000, 50000, 80000, 20000, 60000, 40000, 30000, 90000, 70000, 10000, 550000],
+        }
+    )
+    db_path = _make_db(
+        tmp_path,
+        "status_ffill_subtotal",
+        {"orders": df},
+        create_views=False,
+    )
+
+    report = clean_database(db_path)
+    assert report["subtotal_rows_removed"] == 1
+    assert report["tables"]["orders"]["columns"]["status"]["cleaned_from"] == "ORDER_STATUS"
+
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            'SELECT "order_id", "status", "item" FROM "orders"'
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert rows == [
+        ("ORD1", "hoàn thành", "SP1"),
+        ("ORD1", "hoàn thành", "SP2"),
+        ("ORD2", "huỷ", "SP3"),
+        ("ORD2", "huỷ", "SP4"),
+        ("ORD3", "trả hàng", "SP5"),
+        ("ORD3", "trả hàng", "SP6"),
+        ("ORD4", "đang giao", "SP7"),
+        ("ORD4", "đang giao", "SP8"),
+        ("ORD5", "hoàn thành", "SP9"),
+        ("ORD5", "hoàn thành", "SP10"),
+    ]
+    assert clean_database(db_path)["tables_rebuilt"] == 0
+
+
+def test_clean_order_status_protects_non_order_status_columns(
+    tmp_path: Path,
+) -> None:
+    """Verify non-order status columns (customer, import receipt, stock ledger, payment) are never mutated."""
+    df_customers = pl.DataFrame(
+        {
+            "id": [1, 2, 3, 4],
+            "trang_thai": [
+                "Đang hoạt động",
+                "Đang hoạt động",
+                "Ngừng hoạt động",
+                "Đang hoạt động",
+            ],
+        }
+    )
+    df_imports = pl.DataFrame(
+        {
+            "ma_phieu": [f"PN{i}" for i in range(1, 21)],
+            "trang_thai": ["Đã nhập hàng"] * 19 + ["Đã hủy"],
+        }
+    )
+    df_ledger = pl.DataFrame(
+        {
+            "id": [1, 2, 3, 4, 5, 6],
+            "loai_gd": [
+                "out_sale",
+                "in_purchase",
+                "in_return",
+                "out_sale",
+                "in_purchase",
+                "out_sale",
+            ],
+            "kieu_chung_tu": [
+                "order",
+                "purchase",
+                "return",
+                "order",
+                "purchase",
+                "order",
+            ],
+        }
+    )
+    df_payments = pl.DataFrame(
+        {
+            "id": [1, 2, 3, 4, 5],
+            "pttt": [
+                "Tiền mặt",
+                "Chuyển khoản",
+                "Thu hộ (COD)",
+                "Ghi nợ",
+                "Trả góp",
+            ],
+        }
+    )
+    db_path = _make_db(
+        tmp_path,
+        "non_order_statuses",
+        {
+            "khach_hang": df_customers,
+            "phieu_nhap": df_imports,
+            "the_kho": df_ledger,
+            "thanh_toan": df_payments,
+        },
+        create_views=False,
+    )
+
+    report = clean_database(db_path)
+    for tbl_rep in report["tables"].values():
+        for col_rep in tbl_rep["columns"].values():
+            assert col_rep["cleaned_from"] != "ORDER_STATUS"
+
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute('SELECT DISTINCT "trang_thai" FROM "phieu_nhap"').fetchall() == [
+            ("Đã nhập hàng",),
+            ("Đã hủy",),
+        ]
+        assert conn.execute('SELECT DISTINCT "loai_gd" FROM "the_kho"').fetchall() == [
+            ("out_sale",),
+            ("in_purchase",),
+            ("in_return",),
+        ]
+    finally:
+        conn.close()
+
+
+def test_clean_order_status_preserves_unrecognized_rare_values(
+    tmp_path: Path,
+) -> None:
+    """Verify rare unrecognized status labels are preserved verbatim rather than converted to NULL."""
+    statuses = (
+        ["Thành công"] * 90
+        + ["Đã hủy"] * 5
+        + ["Đổi trả"] * 3
+        + ["Tạm hoãn", "tạm hoãn"]
+    )
+    df = pl.DataFrame(
+        {
+            "order_id": [f"ORD{i:03d}" for i in range(len(statuses))],
+            "status": statuses,
+        }
+    )
+    db_path = _make_db(
+        tmp_path,
+        "rare_unknown_status",
+        {"orders": df},
+        create_views=False,
+    )
+
+    report = clean_database(db_path)
+    col_rep = report["tables"]["orders"]["columns"]["status"]
+    assert col_rep["cleaned_from"] == "ORDER_STATUS"
+    assert col_rep["parsed_count"] == 98
+    assert col_rep["unparsed_count"] == 0
+
+    conn = sqlite3.connect(db_path)
+    try:
+        counts = dict(
+            conn.execute(
+                'SELECT "status", COUNT(*) FROM "orders" GROUP BY "status"'
+            ).fetchall()
+        )
+    finally:
+        conn.close()
+
+    assert counts == {
+        "hoàn thành": 90,
+        "huỷ": 5,
+        "trả hàng": 3,
+        "Tạm hoãn": 2,
+    }
+    assert clean_database(db_path)["tables_rebuilt"] == 0
+
+
+def test_clean_order_status_respects_rulebook_canonical_spelling(
+    tmp_path: Path,
+) -> None:
+    """Verify resolve_canonical_status_labels adapts output diacritics to the split rulebook."""
+    alt_rulebook = tmp_path / "rulebook.md"
+    alt_rulebook.write_text(
+        "# Rulebook\n"
+        "| Trạng thái đơn | mỗi đơn có đúng một trong bốn trạng thái: "
+        "**hoàn thành**, **hủy**, **trả hàng**, **đang giao** |\n",
+        encoding="utf-8",
+    )
+
+    assert classify_order_status_category("Không giao được") == "cancelled"
+    assert classify_order_status_category("Đã hoàn hàng") == "returned"
+    assert classify_order_status_category("Đang giao dịch") == "shipping"
+    assert classify_order_status_category("Đã hoàn thành") == "completed"
+    assert classify_order_status_category("Đã nhập hàng") is None
+    assert classify_order_status_category("Đang hoạt động") is None
+
+    default_labels = resolve_canonical_status_labels(None)
+    assert default_labels["cancelled"] == "huỷ"
+
+    alt_labels = resolve_canonical_status_labels(alt_rulebook)
+    assert alt_labels["cancelled"] == "hủy"
+
+    df = pl.DataFrame(
+        {
+            "order_id": ["D1", "D2", "D3", "D4"],
+            "status": ["Thành công", "Đã huỷ", "Đổi trả", "Đang xử lý"],
+        }
+    )
+    db_path = _make_db(
+        tmp_path,
+        "rulebook_spelling",
+        {"orders": df},
+        create_views=False,
+    )
+
+    profiler = RawDatabaseProfiler(
+        db_path=db_path,
+        clean_db=True,
+        rulebook_path=alt_rulebook,
+    )
+    profile = profiler.profile_database()
+    top_keys = set(profile["tables"]["orders"]["columns"]["status"]["top_10_samples"].keys())
+    assert top_keys == {"hoàn thành", "hủy", "trả hàng", "đang giao"}
+
 
 
 
