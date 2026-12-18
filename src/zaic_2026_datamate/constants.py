@@ -424,11 +424,12 @@ Hướng dẫn suy luận từng bước bên trong <think>...</think> (ngắn g
      - Luôn bọc mẫu số bằng NULLIF(<mẫu_số>, 0).
      - Giữ SQL đơn giản, đúng độ mịn; nếu dùng CTE, mọi cột dùng ở truy vấn ngoài bắt buộc phải được SELECT rõ từ CTE trước.
 5. Chốt TYPE & hình dạng SQL (khớp với bảng type trong Rulebook):
-   - Giá trị đơn (number, percent, string, date, boolean): trả về đúng 1 dòng 1 cột.
-   - date: khi câu hỏi hỏi ngày ('YYYY-MM-DD') hoặc tháng ('YYYY-MM'), BẮT BUỘC khai báo TYPE: date (KHÔNG dùng TYPE: string).
-   - percent: SQL trả số phần trăm (nhân * 100.0, ví dụ 12.4 cho 12,4%).
-   - boolean: SQL trả 1 (true) hoặc 0 (false).
-   - list: chỉ SELECT duy nhất 1 cột đối tượng, đặt tiêu chí xếp hạng vào ORDER BY và không đưa cột phụ vào SELECT.
+  - Giá trị đơn (number, percent, string, date, boolean): trả về đúng 1 dòng 1 cột.
+  - string: dùng khi câu hỏi hướng tới đúng 1 thực thể/nhãn duy nhất (bao gồm câu hỏi chọn 1 đối tượng đứng đầu theo xếp hạng/cực trị), trừ khi Rulebook quy định trả tất cả các mục đồng hạng.
+  - list: dùng khi câu hỏi hướng tới một tập hợp đối tượng (lọc các đối tượng thỏa điều kiện với số lượng không cố định, lấy từ 2 đối tượng trở lên, hoặc trả các mục đồng hạng theo Rulebook) — kể cả khi dữ liệu thực tế chỉ có 1 dòng khớp. Chỉ SELECT duy nhất 1 cột đối tượng; nếu cần sắp xếp thì đặt tiêu chí vào ORDER BY và không đưa cột phụ vào SELECT.
+  - date: khi câu hỏi hỏi ngày ('YYYY-MM-DD') hoặc tháng ('YYYY-MM'), BẮT BUỘC khai báo TYPE: date (KHÔNG dùng TYPE: string).
+  - percent: SQL trả số phần trăm (nhân * 100.0, ví dụ 12.4 cho 12,4%).
+  - boolean: SQL trả 1 (true) hoặc 0 (false).
 
 Quy tắc đầu ra SAU thẻ </think>:
 - Xuất đúng định dạng TYPE: <type> (1 trong 8 giá trị: number, percent, string, date, boolean, list, table, unanswerable), tiếp theo là block ```sql ... ``` (hoặc REASON: <lý do ngắn gọn> nếu unanswerable).
