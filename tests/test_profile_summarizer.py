@@ -275,6 +275,72 @@ def test_vllm_engine_per_request_structured_outputs_list(
         )
 
 
+def test_vllm_engine_per_request_seeds_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify VLLMEngine creates per-request SamplingParams when seed is a sequence."""
+    import vllm
+    from vllm.sampling_params import StructuredOutputsParams
+
+    fake_llm_instance = MagicMock()
+    fake_llm_instance.chat.return_value = _make_fake_vllm_outputs(
+        [f"TYPE: number\n```sql\nSELECT {i}\n```" for i in range(7)]
+    )
+    monkeypatch.setattr(vllm, "LLM", MagicMock(return_value=fake_llm_instance))
+    captured_sampling: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        vllm,
+        "SamplingParams",
+        lambda **kw: (captured_sampling.append(kw) or kw),
+    )
+
+    engine = VLLMEngine(mode="sql_gen")
+    batch_messages = [[{"role": "user", "content": "q"}] for _ in range(7)]
+    seeds = [42, 43, 44, 45, 46, 47, 48]
+
+    outputs = engine.generate(
+        batch_messages,
+        mode="sql_gen",
+        enable_thinking=True,
+        temperature=0.6,
+        seed=seeds,
+        structured_outputs={"grammar": 'root ::= "shared"'},
+    )
+    assert len(outputs) == 7
+    assert len(captured_sampling) == 7
+    assert [sp["seed"] for sp in captured_sampling] == seeds
+    assert all(
+        isinstance(sp["structured_outputs"], StructuredOutputsParams)
+        and sp["structured_outputs"].grammar == 'root ::= "shared"'
+        for sp in captured_sampling
+    )
+    chat_call = fake_llm_instance.chat.call_args
+    assert isinstance(chat_call.kwargs["sampling_params"], list)
+    assert len(chat_call.kwargs["sampling_params"]) == 7
+
+    # Combining per-request seeds and per-request structured_outputs pairs them 1-to-1
+    captured_sampling.clear()
+    fake_llm_instance.chat.return_value = _make_fake_vllm_outputs(["out1", "out2"])
+    paired_outputs = engine.generate(
+        batch_messages[:2],
+        mode="sql_gen",
+        seed=[100, 101],
+        structured_outputs=[
+            {"grammar": 'root ::= "g1"'},
+            {"grammar": 'root ::= "g2"'},
+        ],
+    )
+    assert paired_outputs == ["out1", "out2"]
+    assert [sp["seed"] for sp in captured_sampling] == [100, 101]
+    assert [sp["structured_outputs"].grammar for sp in captured_sampling] == [
+        'root ::= "g1"',
+        'root ::= "g2"',
+    ]
+
+    with pytest.raises(ValueError, match="seed length"):
+        engine.generate(batch_messages[:2], mode="sql_gen", seed=[42, 43, 44])
+
+
 def test_shared_sql_gen_engine_serves_summarize_mode_without_conflict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -8,8 +8,14 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from zaic_2026_datamate.constants import DEFAULT_SEED, DEFAULT_SQL_MAX_RETRIES
+from zaic_2026_datamate.constants import (
+    DEFAULT_SEED,
+    DEFAULT_SQL_ABSTAIN_THRESHOLD,
+    DEFAULT_SQL_MAX_RETRIES,
+    DEFAULT_SQL_NUM_CANDIDATES,
+)
 from zaic_2026_datamate.sql_generation.pipeline import SQLGenerationPipeline
+from zaic_2026_datamate.sql_generation.self_consistency import compute_expected_pa
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -117,6 +123,25 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_SEED,
         help=f"Deterministic seed for LLM decoding (default: {DEFAULT_SEED}).",
     )
+    parser.add_argument(
+        "--num-candidates",
+        type=int,
+        default=DEFAULT_SQL_NUM_CANDIDATES,
+        help=(
+            "Number of self-consistency SQL candidates per question using distinct "
+            f"seeds starting from --seed (default: {DEFAULT_SQL_NUM_CANDIDATES}; "
+            "set 1 to disable self-consistency)."
+        ),
+    )
+    parser.add_argument(
+        "--abstain-threshold",
+        type=float,
+        default=DEFAULT_SQL_ABSTAIN_THRESHOLD,
+        help=(
+            "Optimal abstain confidence threshold tau: answer iff p_i > tau "
+            f"(default: {DEFAULT_SQL_ABSTAIN_THRESHOLD})."
+        ),
+    )
     return parser
 
 
@@ -140,6 +165,8 @@ def main(argv: list[str] | None = None) -> int:
         linear_backend=args.linear_backend,
         use_structured_grammar=args.use_structured_grammar,
         seed=args.seed,
+        num_candidates=args.num_candidates,
+        abstain_threshold=args.abstain_threshold,
     )
 
     submissions = pipeline.run(
@@ -149,10 +176,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     elapsed = time.perf_counter() - t0
     type_counts = Counter(sub.type for sub in submissions)
+    sc_decisions = [
+        sub.sql_generation.self_consistency
+        for sub in submissions
+        if sub.sql_generation is not None
+        and sub.sql_generation.self_consistency is not None
+    ]
+    epa_suffix = (
+        f", E[PA]={compute_expected_pa(sc_decisions):.4f}"
+        if sc_decisions
+        else ""
+    )
 
     print(
         f"Completed {len(submissions)} question(s) in {elapsed:.2f}s "
-        f"(types={dict(sorted(type_counts.items()))}).",
+        f"(types={dict(sorted(type_counts.items()))}{epa_suffix}).",
         file=sys.stderr,
     )
     print(f"Submission: {pipeline.output_path}", file=sys.stderr)

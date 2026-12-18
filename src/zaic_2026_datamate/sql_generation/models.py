@@ -179,10 +179,11 @@ class SQLGenerationResult:
     llm_calls: int = 0
     abstain_triggered: bool = False
     abstain_reason: str | None = None
+    self_consistency: Any | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize generation outcome to a JSON-safe dictionary."""
-        return {
+        payload: dict[str, Any] = {
             "initial_sql": self.initial_sql,
             "final_sql": self.final_sql,
             "predicted_type": self.predicted_type,
@@ -207,6 +208,13 @@ class SQLGenerationResult:
             ),
             "attempts": [attempt.to_dict() for attempt in self.attempts],
         }
+        if self.self_consistency is not None:
+            payload["self_consistency"] = (
+                self.self_consistency.to_dict()
+                if hasattr(self.self_consistency, "to_dict")
+                else self.self_consistency
+            )
+        return payload
 
 
 @dataclass

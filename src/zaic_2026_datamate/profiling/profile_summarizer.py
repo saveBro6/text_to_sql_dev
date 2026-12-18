@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import unicodedata
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypedDict, runtime_checkable
 
@@ -210,7 +211,7 @@ class LLMEngineProtocol(Protocol):
         max_tokens: int | None = None,
         temperature: float = 0.0,
         stop: list[str] | None = None,
-        seed: int | None = None,
+        seed: int | Sequence[int | None] | None = None,
         thinking_token_budget: int | None = None,
         mode: EngineMode | None = None,
         enable_thinking: bool | None = None,
@@ -369,7 +370,7 @@ class VLLMEngine:
         max_tokens: int | None = None,
         temperature: float = 0.0,
         stop: list[str] | None = None,
-        seed: int | None = None,
+        seed: int | Sequence[int | None] | None = None,
         thinking_token_budget: int | None = None,
         mode: EngineMode | None = None,
         enable_thinking: bool | None = None,
@@ -420,8 +421,6 @@ class VLLMEngine:
             "stop": stop_tokens,
             **kwargs,
         }
-        if seed is not None:
-            sampling_kwargs["seed"] = seed
 
         if effective_mode == "summarize":
             sampling_kwargs.pop("thinking_token_budget", None)
@@ -434,27 +433,45 @@ class VLLMEngine:
             sampling_kwargs["thinking_token_budget"] = thinking_token_budget
 
         batch_size = 1 if is_single else len(prompts)
+        is_per_request_seed = isinstance(seed, Sequence) and not isinstance(
+            seed, (str, bytes)
+        )
+        if is_per_request_seed and len(seed) != batch_size:
+            raise ValueError(
+                f"seed length ({len(seed)}) must match prompt batch size ({batch_size})."
+            )
+
         structured_outputs_arg = sampling_kwargs.pop("structured_outputs", None)
-        if isinstance(structured_outputs_arg, (list, tuple)):
-            if len(structured_outputs_arg) != batch_size:
-                raise ValueError(
-                    f"structured_outputs length ({len(structured_outputs_arg)}) must match "
-                    f"prompt batch size ({batch_size})."
+        is_per_request_so = isinstance(structured_outputs_arg, (list, tuple))
+        if is_per_request_so and len(structured_outputs_arg) != batch_size:
+            raise ValueError(
+                f"structured_outputs length ({len(structured_outputs_arg)}) must match "
+                f"prompt batch size ({batch_size})."
+            )
+
+        if is_per_request_seed or is_per_request_so:
+            shared_so = (
+                None
+                if is_per_request_so or structured_outputs_arg is None
+                else _coerce_structured_outputs(structured_outputs_arg)
+            )
+            sampling_params: Any = []
+            for idx in range(batch_size):
+                item_kwargs = dict(sampling_kwargs)
+                item_seed = seed[idx] if is_per_request_seed else seed  # type: ignore[index]
+                if item_seed is not None:
+                    item_kwargs["seed"] = int(item_seed)
+                item_so = (
+                    _coerce_structured_outputs(structured_outputs_arg[idx])
+                    if is_per_request_so
+                    else shared_so
                 )
-            sampling_params: Any = [
-                SamplingParams(
-                    **{
-                        **sampling_kwargs,
-                        **(
-                            {"structured_outputs": _coerce_structured_outputs(so_item)}
-                            if so_item is not None
-                            else {}
-                        ),
-                    }
-                )
-                for so_item in structured_outputs_arg
-            ]
+                if item_so is not None:
+                    item_kwargs["structured_outputs"] = item_so
+                sampling_params.append(SamplingParams(**item_kwargs))
         else:
+            if seed is not None:
+                sampling_kwargs["seed"] = int(seed)
             if structured_outputs_arg is not None:
                 sampling_kwargs["structured_outputs"] = _coerce_structured_outputs(
                     structured_outputs_arg

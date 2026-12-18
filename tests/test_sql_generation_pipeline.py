@@ -53,7 +53,7 @@ class ScriptedLLMEngine:
         max_tokens: int | None = None,
         temperature: float = 0.0,
         stop: list[str] | None = None,
-        seed: int | None = None,
+        seed: int | list[int] | None = None,
         thinking_token_budget: int | None = None,
         mode: str | None = None,
         enable_thinking: bool | None = None,
@@ -182,7 +182,7 @@ def test_sql_generator_batched_waves_sampling_params_and_abstain_guardrail(
     ]
 
     fake_llm = ScriptedLLMEngine([wave0, wave1, wave2])
-    generator = SQLGenerator(llm_engine=fake_llm, max_retries=2)
+    generator = SQLGenerator(llm_engine=fake_llm, max_retries=2, num_candidates=1)
     gen_results = generator.generate_batch(
         questions=questions,
         linking_results=link_results,
@@ -220,6 +220,7 @@ def test_sql_generator_batched_waves_sampling_params_and_abstain_guardrail(
         llm_engine=no_grammar_llm,
         max_retries=0,
         use_structured_grammar=False,
+        num_candidates=1,
     )
     no_grammar_gen.generate_batch(
         questions=[questions[1]],
@@ -453,6 +454,7 @@ def test_embed_gpu_util_prod_vs_local_and_end_to_end_pipeline(
         cache_base_dir=tmp_path / "cache",
         questions_path=questions_path,
         local=False,
+        num_candidates=1,
     )
     assert pipeline.embed_gpu_memory_utilization == DEFAULT_PROD_EMBED_GPU_UTIL
 
@@ -610,6 +612,7 @@ def test_pipeline_preflight_profiling_fault_isolation_and_no_duplicate_submissio
         output_path=result_dir / "submission.jsonl",
         logs_dir=result_dir / "logs",
         cache_base_dir=tmp_path / "cache",
+        num_candidates=1,
     )
 
     submissions = pipeline.run(questions=questions)
@@ -728,7 +731,12 @@ def test_cli_seed_override_propagates_to_pipeline_and_generator(tmp_path: Path) 
         ['TYPE: number\n```sql\nSELECT BAD_COL FROM "Sales";\n```'],
         ['TYPE: number\n```sql\nSELECT SUM("revenue") FROM "Sales";\n```'],
     ])
-    generator = SQLGenerator(llm_engine=engine, max_retries=1, seed=1234)
+    generator = SQLGenerator(
+        llm_engine=engine,
+        max_retries=1,
+        seed=1234,
+        num_candidates=1,
+    )
     results = generator.generate_batch(
         questions=[
             QuestionItem(
@@ -793,3 +801,224 @@ def test_cli_linear_backend_override_propagates_to_vllm_engine(
 
     pipeline._ensure_llm_engine()
     assert captured_llm_kwargs[-1]["linear_backend"] == "marlin"
+
+
+def test_sql_generator_self_consistency_7_candidates_seeds_and_abstain(
+    tmp_path: Path,
+) -> None:
+    db_path = _build_test_db(tmp_path / "sc.db")
+    meta = _sample_meta()
+
+    questions = [
+        QuestionItem("q_consensus", "biz_1", "Doanh thu hoàn thành?", "2026-03-31"),
+        QuestionItem("q_low_conf", "biz_1", "Doanh thu mơ hồ?", "2026-03-31"),
+    ]
+    link_results = [
+        SchemaLinkingResult(
+            final_linked_schema={'"Sales"."revenue"', '"Sales"."status"'},
+            canonical_schema={"Sales.revenue", "Sales.status"},
+        )
+        for _ in questions
+    ]
+
+    ok_200k = (
+        'Suy luận</think>\nTYPE: number\n'
+        '```sql\nSELECT SUM("revenue") FROM "Sales" WHERE "status" = \'Hoàn thành\'\n```'
+    )
+    ok_250k = (
+        'Suy luận</think>\nTYPE: number\n'
+        '```sql\nSELECT SUM("revenue") FROM "Sales"\n```'
+    )
+    ok_120k = (
+        'Suy luận</think>\nTYPE: number\n'
+        '```sql\nSELECT MAX("revenue") FROM "Sales"\n```'
+    )
+    bad_col = (
+        'Sai cột</think>\nTYPE: number\n'
+        '```sql\nSELECT SUM("bad_col") FROM "Sales"\n```'
+    )
+
+    # Wave 0 (2 questions x 7 candidates = 14 contiguous slots):
+    # - q_consensus: 3x 200k, 1x bad_col (will repair to 200k on wave 1 -> 4/7), 2x 250k, 1x 120k
+    # - q_low_conf:  3x 200k, 2x 250k, 2x 120k -> max 3/7 <= 0.5 -> abstain
+    wave0 = [
+        ok_200k,
+        bad_col,
+        ok_200k,
+        ok_250k,
+        ok_200k,
+        ok_250k,
+        ok_120k,
+        ok_200k,
+        ok_200k,
+        ok_200k,
+        ok_250k,
+        ok_250k,
+        ok_120k,
+        ok_120k,
+    ]
+    # Wave 1: ONLY slot 1 (q_consensus, candidate 1) retries with seed 42 + 1*7 + 1 = 50
+    wave1 = [ok_200k]
+
+    fake_llm = ScriptedLLMEngine([wave0, wave1])
+    generator = SQLGenerator(llm_engine=fake_llm, max_retries=1)
+    assert generator.num_candidates == 7
+    assert generator.abstain_threshold == 0.5
+
+    results = generator.generate_batch(
+        questions=questions,
+        linking_results=link_results,
+        processed_metadata=meta,
+        db_path=db_path,
+    )
+
+    assert len(fake_llm.calls) == 2
+    assert fake_llm.calls[0]["seed"] == [
+        42, 43, 44, 45, 46, 47, 48,
+        42, 43, 44, 45, 46, 47, 48,
+    ]
+    assert fake_llm.calls[1]["seed"] == [50]
+
+    # Contiguous prompt grouping: first 7 prompts identical (q0), next 7 identical (q1)
+    wave0_prompts = fake_llm.calls[0]["prompts"]
+    assert all(p == wave0_prompts[0] for p in wave0_prompts[:7])
+    assert all(p == wave0_prompts[7] for p in wave0_prompts[7:])
+
+    # q_consensus reaches 4/7 -> answers 200000
+    r_ok = results[0]
+    assert r_ok.abstain_triggered is False
+    assert r_ok.llm_calls == 8
+    assert r_ok.self_consistency is not None
+    assert r_ok.self_consistency.decision == "answer"
+    assert r_ok.self_consistency.final_type == "number"
+    assert r_ok.self_consistency.final_answer == 200000
+    assert r_ok.self_consistency.selected_candidate_index == 0
+    assert abs(r_ok.self_consistency.confidence_p - 4 / 7) < 1e-9
+    assert abs(r_ok.self_consistency.expected_pa - 1 / 7) < 1e-9
+
+    # q_low_conf has max 3/7 -> abstains
+    r_abs = results[1]
+    assert r_abs.abstain_triggered is True
+    assert r_abs.llm_calls == 7
+    assert r_abs.self_consistency is not None
+    assert r_abs.self_consistency.decision == "abstain"
+    assert r_abs.self_consistency.final_type == "abstain"
+    assert "self_consistency_low_confidence_3_of_7" in (r_abs.abstain_reason or "")
+    assert r_abs.self_consistency.expected_pa == 0.0
+
+
+def test_pipeline_and_cli_self_consistency_defaults_and_trace_log(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from zaic_2026_datamate.constants import (
+        DEFAULT_SQL_ABSTAIN_THRESHOLD,
+        DEFAULT_SQL_NUM_CANDIDATES,
+    )
+    from zaic_2026_datamate.sql_generation.cli import build_parser
+
+    default_args = build_parser().parse_args([])
+    assert default_args.num_candidates == DEFAULT_SQL_NUM_CANDIDATES == 7
+    assert default_args.abstain_threshold == DEFAULT_SQL_ABSTAIN_THRESHOLD == 0.5
+
+    custom_args = build_parser().parse_args([
+        "--num-candidates",
+        "5",
+        "--abstain-threshold",
+        "0.6",
+    ])
+    assert custom_args.num_candidates == 5
+    assert custom_args.abstain_threshold == 0.6
+
+    data_dir = tmp_path / "data"
+    biz_dir = data_dir / "biz_001"
+    biz_dir.mkdir(parents=True)
+    (biz_dir / "README.md").write_text("## Quy Ước\nOK", encoding="utf-8")
+    rulebook_path = tmp_path / "rulebook.md"
+    rulebook_path.write_text("# Rulebook", encoding="utf-8")
+    db_path = _build_test_db(tmp_path / "biz_001.db")
+
+    class _FakeVec:
+        _embedder = object()
+
+    class _FakeOrch:
+        def __init__(self, **kwargs: Any) -> None:
+            self.cache_dir = Path(kwargs["cache_dir"])
+
+        def has_valid_cache(self) -> bool:
+            return True
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+            return None
+
+        def run_pipeline(self, force_rebuild: bool = False) -> dict[str, Any]:
+            return {
+                "metadata": _sample_meta(),
+                "raw_profile": None,
+                "value_indexer": None,
+                "vector_indexer": _FakeVec(),
+                "db_path": db_path,
+                "cache_dir": self.cache_dir,
+                "from_cache": True,
+            }
+
+    monkeypatch.setattr(
+        "zaic_2026_datamate.sql_generation.pipeline.ProfilingOrchestrator",
+        _FakeOrch,
+    )
+    monkeypatch.setattr(
+        "zaic_2026_datamate.sql_generation.pipeline.TaskAlignedSchemaLinker.link_batch",
+        lambda self, qs, **kwargs: [
+            SchemaLinkingResult(
+                final_linked_schema={'"Sales"."revenue"', '"Sales"."status"'},
+                canonical_schema={"Sales.revenue", "Sales.status"},
+            )
+            for _ in qs
+        ],
+    )
+
+    ok_200k = (
+        'OK</think>\nTYPE: number\n'
+        '```sql\nSELECT SUM("revenue") FROM "Sales" WHERE "status" = \'Hoàn thành\'\n```'
+    )
+    ok_250k = 'ALT</think>\nTYPE: number\n```sql\nSELECT SUM("revenue") FROM "Sales"\n```'
+
+    # 5/7 agree on 200000 -> answer; 2/7 on 250000
+    fake_llm = ScriptedLLMEngine([[ok_200k, ok_200k, ok_200k, ok_200k, ok_200k, ok_250k, ok_250k]])
+
+    result_dir = tmp_path / "result_sc"
+    pipeline = SQLGenerationPipeline(
+        data_dir=data_dir,
+        rulebook_path=rulebook_path,
+        llm_engine=fake_llm,
+        output_path=result_dir / "submission.jsonl",
+        logs_dir=result_dir / "logs",
+        cache_base_dir=tmp_path / "cache",
+    )
+    assert pipeline.num_candidates == 7
+    assert pipeline.abstain_threshold == 0.5
+
+    subs = pipeline.run(
+        questions=[QuestionItem("q_sc_1", "biz_001", "Tổng doanh thu?", "2026-03-31")]
+    )
+    assert len(subs) == 1
+    assert subs[0].to_submission_dict() == {
+        "id": "q_sc_1",
+        "type": "number",
+        "answer": 200000,
+    }
+
+    log_data = json.loads((result_dir / "logs" / "q_sc_1.json").read_text(encoding="utf-8"))
+    sc_log = log_data["sql_generation"]["self_consistency"]
+    assert sc_log["decision"] == "answer"
+    assert sc_log["seeds"] == [42, 43, 44, 45, 46, 47, 48]
+    assert sc_log["num_candidates"] == 7
+    assert sc_log["valid_candidates"] == 7
+    assert abs(sc_log["confidence_p"] - round(5 / 7, 6)) < 1e-6
+    assert abs(sc_log["expected_pa"] - round(2 * (5 / 7) - 1, 6)) < 1e-6
+    assert len(sc_log["clusters"]) == 2
+    assert sc_log["clusters"][0]["votes"] == 5
+    assert len(sc_log["candidates"]) == 7

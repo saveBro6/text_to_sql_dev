@@ -7,9 +7,11 @@ from typing import Any
 
 from zaic_2026_datamate.constants import (
     DEFAULT_SEED,
+    DEFAULT_SQL_ABSTAIN_THRESHOLD,
     DEFAULT_SQL_MAX_RETRIES,
     DEFAULT_SQL_MAX_ROWS,
     DEFAULT_SQL_MIN_P,
+    DEFAULT_SQL_NUM_CANDIDATES,
     DEFAULT_SQL_OUTPUT_TOKEN_BUDGET,
     DEFAULT_SQL_PRESENCE_PENALTY,
     DEFAULT_SQL_REPETITION_PENALTY,
@@ -38,6 +40,11 @@ from zaic_2026_datamate.sql_generation.prompt_builder import (
     build_sql_generation_messages,
     build_sql_system_prompt,
 )
+from zaic_2026_datamate.sql_generation.result_formatter import ResultFormatter
+from zaic_2026_datamate.sql_generation.self_consistency import (
+    CandidateOutcome,
+    select_self_consistency_answer,
+)
 from zaic_2026_datamate.sql_generation.sql_validator import (
     SQLValidator,
     parse_typed_sql_output,
@@ -53,7 +60,7 @@ _STATIC_TYPED_SQL_STRUCTURED_OUTPUT: dict[str, str] = {
 
 
 class SQLGenerator:
-    """Batched single-model SQL generator with execution-guided multi-turn repair."""
+    """Batched single-model SQL generator with execution-guided self-correction and self-consistency."""
 
     def __init__(
         self,
@@ -68,9 +75,24 @@ class SQLGenerator:
         abstain_on_zero_scalar: bool = True,
         use_structured_grammar: bool = True,
         seed: int = DEFAULT_SEED,
+        num_candidates: int = DEFAULT_SQL_NUM_CANDIDATES,
+        abstain_threshold: float = DEFAULT_SQL_ABSTAIN_THRESHOLD,
+        formatter: ResultFormatter | None = None,
     ) -> None:
+        resolved_num_candidates = int(num_candidates)
+        if resolved_num_candidates < 1:
+            raise ValueError(
+                f"num_candidates must be >= 1, got {num_candidates!r}."
+            )
+        resolved_threshold = float(abstain_threshold)
+        if not (0.0 <= resolved_threshold < 1.0):
+            raise ValueError(
+                f"abstain_threshold must lie in [0.0, 1.0), got {abstain_threshold!r}."
+            )
+
         self.llm_engine = llm_engine
         self.validator = validator or SQLValidator()
+        self.formatter = formatter or ResultFormatter()
         self.max_retries = max(0, int(max_retries))
         self.thinking_token_budget = max(0, int(thinking_token_budget))
         self.output_token_budget = max(64, int(output_token_budget))
@@ -79,21 +101,33 @@ class SQLGenerator:
         self.abstain_on_zero_scalar = bool(abstain_on_zero_scalar)
         self.use_structured_grammar = bool(use_structured_grammar)
         self.seed = int(seed)
+        self.num_candidates = resolved_num_candidates
+        self.abstain_threshold = resolved_threshold
 
     def _call_llm_batch(
         self,
         messages_batch: list[list[ChatMessage]],
-        wave: int,
+        seeds: list[int],
         *,
         structured_outputs: dict[str, Any] | None = None,
     ) -> list[str]:
         """Run one batched thinking generation wave with fixed Qwen3.5 coding sampling."""
         if not messages_batch:
             return []
+        if len(seeds) != len(messages_batch):
+            raise ValueError(
+                f"Mismatched lengths: {len(seeds)} seeds vs {len(messages_batch)} prompts."
+            )
 
         extra_kwargs: dict[str, Any] = {}
         if structured_outputs is not None:
             extra_kwargs["structured_outputs"] = structured_outputs
+
+        seed_arg: int | list[int] = (
+            seeds[0]
+            if (self.num_candidates == 1 and len(set(seeds)) == 1)
+            else list(seeds)
+        )
 
         raw_outputs = self.llm_engine.generate(
             messages_batch,
@@ -107,7 +141,7 @@ class SQLGenerator:
             min_p=DEFAULT_SQL_MIN_P,
             presence_penalty=DEFAULT_SQL_PRESENCE_PENALTY,
             repetition_penalty=DEFAULT_SQL_REPETITION_PENALTY,
-            seed=self.seed + wave,
+            seed=seed_arg,
             stop=list(DEFAULT_SQL_STOP_TOKENS),
             **extra_kwargs,
         )
@@ -115,7 +149,7 @@ class SQLGenerator:
             return [raw_outputs]
         return [str(item) for item in raw_outputs]
 
-    def generate_batch(
+    def generate_candidates_batch(
         self,
         questions: list[QuestionItem],
         linking_results: list[SchemaLinkingResult],
@@ -125,8 +159,8 @@ class SQLGenerator:
         raw_profile: dict[str, Any] | None = None,
         rulebook_text: str = "",
         business_readme: str = "",
-    ) -> list[SQLGenerationResult]:
-        """Generate, validate, execute, and self-correct SQL across a business batch."""
+    ) -> list[list[SQLGenerationResult]]:
+        """Generate, validate, execute, and self-correct K candidate SQLs per question."""
         if len(questions) != len(linking_results):
             raise ValueError(
                 f"Mismatched lengths: {len(questions)} questions vs "
@@ -147,7 +181,7 @@ class SQLGenerator:
             business_readme=business_readme,
         )
 
-        conversations: list[list[ChatMessage]] = [
+        base_conversations: list[list[ChatMessage]] = [
             build_sql_generation_messages(
                 question=q.question,
                 as_of_date=q.as_of_date,
@@ -165,29 +199,44 @@ class SQLGenerator:
             else None
         )
 
-        results: list[SQLGenerationResult] = [SQLGenerationResult() for _ in questions]
-        last_failure_codes: list[str | None] = [None for _ in questions]
-        pending_indices: list[int] = list(range(len(questions)))
+        num_cands = self.num_candidates
+        total_slots = len(questions) * num_cands
+
+        # Keep all K candidates of each question contiguous to maximize vLLM APC hit rate
+        conversations: list[list[ChatMessage]] = [
+            list(base_conversations[q_idx])
+            for q_idx in range(len(questions))
+            for _ in range(num_cands)
+        ]
+        results: list[SQLGenerationResult] = [
+            SQLGenerationResult() for _ in range(total_slots)
+        ]
+        last_failure_codes: list[str | None] = [None for _ in range(total_slots)]
+        pending_slots: list[int] = list(range(total_slots))
 
         for wave in range(self.max_retries + 1):
-            if not pending_indices:
+            if not pending_slots:
                 break
 
-            batch_messages = [conversations[idx] for idx in pending_indices]
+            batch_messages = [conversations[slot] for slot in pending_slots]
+            batch_seeds = [
+                self.seed + wave * num_cands + (slot % num_cands)
+                for slot in pending_slots
+            ]
             raw_outputs = self._call_llm_batch(
                 batch_messages,
-                wave=wave,
+                seeds=batch_seeds,
                 structured_outputs=structured_output_spec,
             )
-            if len(raw_outputs) != len(pending_indices):
+            if len(raw_outputs) != len(pending_slots):
                 raise RuntimeError(
                     f"LLM returned {len(raw_outputs)} outputs for "
-                    f"{len(pending_indices)} prompts in wave {wave}."
+                    f"{len(pending_slots)} prompts in wave {wave}."
                 )
 
             next_pending: list[int] = []
-            for idx, raw_output in zip(pending_indices, raw_outputs, strict=True):
-                res = results[idx]
+            for slot, raw_output in zip(pending_slots, raw_outputs, strict=True):
+                res = results[slot]
                 res.llm_calls += 1
                 res.retry_count = wave
 
@@ -223,7 +272,7 @@ class SQLGenerator:
                     res.execution = None
                     res.abstain_triggered = False
                     res.abstain_reason = None
-                    last_failure_codes[idx] = None
+                    last_failure_codes[slot] = None
                     res.attempts.append(attempt)
                     continue
                 else:
@@ -259,29 +308,129 @@ class SQLGenerator:
                                 feedback = anomaly_msg
 
                 res.attempts.append(attempt)
-                last_failure_codes[idx] = failure_code
+                last_failure_codes[slot] = failure_code
 
                 if failure_code is None:
                     res.abstain_triggered = False
                     res.abstain_reason = None
                 elif wave < self.max_retries:
-                    conversations[idx] = append_repair_turn(
-                        conversations[idx],
+                    conversations[slot] = append_repair_turn(
+                        conversations[slot],
                         failed_type=parsed.predicted_type,
                         failed_sql=parsed.sql,
                         raw_payload_snippet=raw_output,
                         error_feedback=feedback or failure_code,
                     )
-                    next_pending.append(idx)
+                    next_pending.append(slot)
 
-            pending_indices = next_pending
+            pending_slots = next_pending
 
-        for idx, res in enumerate(results):
-            if last_failure_codes[idx] is not None:
+        for slot, res in enumerate(results):
+            if last_failure_codes[slot] is not None:
                 res.abstain_triggered = True
-                res.abstain_reason = last_failure_codes[idx]
+                res.abstain_reason = last_failure_codes[slot]
 
-        return results
+        return [
+            results[q_idx * num_cands : (q_idx + 1) * num_cands]
+            for q_idx in range(len(questions))
+        ]
+
+    def generate_batch(
+        self,
+        questions: list[QuestionItem],
+        linking_results: list[SchemaLinkingResult],
+        processed_metadata: dict[str, Any],
+        db_path: Path | str,
+        *,
+        raw_profile: dict[str, Any] | None = None,
+        rulebook_text: str = "",
+        business_readme: str = "",
+    ) -> list[SQLGenerationResult]:
+        """Generate SQL candidates across a business batch and aggregate via self-consistency."""
+        all_candidates = self.generate_candidates_batch(
+            questions=questions,
+            linking_results=linking_results,
+            processed_metadata=processed_metadata,
+            db_path=db_path,
+            raw_profile=raw_profile,
+            rulebook_text=rulebook_text,
+            business_readme=business_readme,
+        )
+        if not all_candidates:
+            return []
+
+        if self.num_candidates == 1:
+            return [cands[0] for cands in all_candidates]
+
+        aggregated: list[SQLGenerationResult] = []
+        for cands in all_candidates:
+            outcomes: list[CandidateOutcome] = []
+            for cand_idx, cand in enumerate(cands):
+                fmt_type, fmt_answer, fmt_reason = self.formatter.format_result(
+                    cand.execution,
+                    cand.predicted_type,
+                    abstain_triggered=cand.abstain_triggered,
+                    reason=cand.reason,
+                )
+                outcomes.append(
+                    CandidateOutcome(
+                        candidate_index=cand_idx,
+                        seed=self.seed + cand_idx,
+                        formatted_type=fmt_type,
+                        formatted_answer=fmt_answer,
+                        formatted_reason=fmt_reason,
+                        generation=cand,
+                    )
+                )
+
+            decision = select_self_consistency_answer(
+                outcomes,
+                abstain_threshold=self.abstain_threshold,
+            )
+            total_llm_calls = sum(cand.llm_calls for cand in cands)
+
+            if (
+                decision.decision == "answer"
+                and decision.selected_candidate_index is not None
+            ):
+                winner = cands[decision.selected_candidate_index]
+                aggregated.append(
+                    SQLGenerationResult(
+                        initial_sql=winner.initial_sql,
+                        final_sql=winner.final_sql,
+                        predicted_type=winner.predicted_type,
+                        reason=winner.reason,
+                        thinking_trace=winner.thinking_trace,
+                        retry_count=winner.retry_count,
+                        attempts=list(winner.attempts),
+                        execution=winner.execution,
+                        is_valid_syntax=winner.is_valid_syntax,
+                        llm_calls=total_llm_calls,
+                        abstain_triggered=False,
+                        abstain_reason=None,
+                        self_consistency=decision,
+                    )
+                )
+            else:
+                aggregated.append(
+                    SQLGenerationResult(
+                        initial_sql="",
+                        final_sql="",
+                        predicted_type=None,
+                        reason=None,
+                        thinking_trace="",
+                        retry_count=max((cand.retry_count for cand in cands), default=0),
+                        attempts=[],
+                        execution=None,
+                        is_valid_syntax=False,
+                        llm_calls=total_llm_calls,
+                        abstain_triggered=True,
+                        abstain_reason=decision.selection_reason,
+                        self_consistency=decision,
+                    )
+                )
+
+        return aggregated
 
     def generate_single(
         self,

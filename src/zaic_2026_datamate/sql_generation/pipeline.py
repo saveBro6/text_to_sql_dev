@@ -19,8 +19,10 @@ from zaic_2026_datamate.constants import (
     DEFAULT_PROD_EMBED_GPU_UTIL,
     DEFAULT_PROFILE_CACHE_DIR,
     DEFAULT_SEED,
+    DEFAULT_SQL_ABSTAIN_THRESHOLD,
     DEFAULT_SQL_MAX_RETRIES,
     DEFAULT_SQL_MAX_ROWS,
+    DEFAULT_SQL_NUM_CANDIDATES,
     DEFAULT_SQL_TIMEOUT_SECONDS,
     DEFAULT_SUBMISSION_PATH,
 )
@@ -131,7 +133,20 @@ class SQLGenerationPipeline:
         linear_backend: str | None = None,
         use_structured_grammar: bool = True,
         seed: int = DEFAULT_SEED,
+        num_candidates: int = DEFAULT_SQL_NUM_CANDIDATES,
+        abstain_threshold: float = DEFAULT_SQL_ABSTAIN_THRESHOLD,
     ) -> None:
+        resolved_num_candidates = int(num_candidates)
+        if resolved_num_candidates < 1:
+            raise ValueError(
+                f"num_candidates must be >= 1, got {num_candidates!r}."
+            )
+        resolved_abstain_threshold = float(abstain_threshold)
+        if not (0.0 <= resolved_abstain_threshold < 1.0):
+            raise ValueError(
+                f"abstain_threshold must lie in [0.0, 1.0), got {abstain_threshold!r}."
+            )
+
         self.data_dir = Path(data_dir).resolve()
         self.rulebook_path = Path(rulebook_path).resolve() if rulebook_path else None
         self.llm_engine = llm_engine
@@ -164,6 +179,8 @@ class SQLGenerationPipeline:
         self.linear_backend = linear_backend
         self.use_structured_grammar = bool(use_structured_grammar)
         self.seed = int(seed)
+        self.num_candidates = resolved_num_candidates
+        self.abstain_threshold = resolved_abstain_threshold
         self.formatter = ResultFormatter()
 
     @classmethod
@@ -188,6 +205,8 @@ class SQLGenerationPipeline:
         linear_backend: str | None = None,
         use_structured_grammar: bool = True,
         seed: int = DEFAULT_SEED,
+        num_candidates: int = DEFAULT_SQL_NUM_CANDIDATES,
+        abstain_threshold: float = DEFAULT_SQL_ABSTAIN_THRESHOLD,
     ) -> SQLGenerationPipeline:
         """Create a pipeline configured from a dataset split name or directory path."""
         paths = resolve_split_paths(
@@ -246,6 +265,8 @@ class SQLGenerationPipeline:
             linear_backend=linear_backend,
             use_structured_grammar=use_structured_grammar,
             seed=seed,
+            num_candidates=num_candidates,
+            abstain_threshold=abstain_threshold,
         )
 
     def load_questions(
@@ -459,6 +480,9 @@ class SQLGenerationPipeline:
             abstain_on_zero_scalar=self.abstain_on_zero_scalar,
             use_structured_grammar=self.use_structured_grammar,
             seed=self.seed,
+            num_candidates=self.num_candidates,
+            abstain_threshold=self.abstain_threshold,
+            formatter=self.formatter,
         )
 
         all_submissions: list[QuestionSubmission] = []
@@ -599,25 +623,32 @@ class SQLGenerationPipeline:
                             biz_items, linking_results, sql_results, strict=True
                         ):
                             try:
-                                final_type, final_answer, final_reason = (
-                                    self.formatter.format_result(
-                                        sql_res.execution,
-                                        sql_res.predicted_type,
-                                        abstain_triggered=sql_res.abstain_triggered,
-                                        reason=sql_res.reason,
-                                    )
-                                )
-                                if final_type == "abstain":
-                                    sel_reason = (
-                                        sql_res.abstain_reason
-                                        or "formatter_abstain_guardrail"
-                                    )
-                                elif final_type == "unanswerable":
-                                    sel_reason = "model_declared_unanswerable"
+                                sc_decision = sql_res.self_consistency
+                                if sc_decision is not None:
+                                    final_type = sc_decision.final_type
+                                    final_answer = sc_decision.final_answer
+                                    final_reason = sc_decision.final_reason
+                                    sel_reason = sc_decision.selection_reason
                                 else:
-                                    sel_reason = (
-                                        f"sql_execution_ok_wave_{sql_res.retry_count}"
+                                    final_type, final_answer, final_reason = (
+                                        self.formatter.format_result(
+                                            sql_res.execution,
+                                            sql_res.predicted_type,
+                                            abstain_triggered=sql_res.abstain_triggered,
+                                            reason=sql_res.reason,
+                                        )
                                     )
+                                    if final_type == "abstain":
+                                        sel_reason = (
+                                            sql_res.abstain_reason
+                                            or "formatter_abstain_guardrail"
+                                        )
+                                    elif final_type == "unanswerable":
+                                        sel_reason = "model_declared_unanswerable"
+                                    else:
+                                        sel_reason = (
+                                            f"sql_execution_ok_wave_{sql_res.retry_count}"
+                                        )
 
                                 sub = QuestionSubmission(
                                     id=q_item.id,
