@@ -387,8 +387,8 @@ def test_filtered_readme_notes_appear_in_both_case_c_and_case_e_system_messages(
             assert SCHEMA_LINKING_SYSTEM_PROMPT in sys_msg
             assert DATA_INSTRUCTION_SEPARATION_DIRECTIVE in sys_msg
             assert "Chỉ tính đơn Hoàn thành." in sys_msg
-            assert "## File" not in sys_msg
-            assert "## Cột trong" not in sys_msg
+            assert "## File" in sys_msg
+            assert "## Cột trong" in sys_msg
     finally:
         val_idx.close()
 
@@ -1416,5 +1416,60 @@ def test_large_db_30_cols_case_e_injects_full_rulebook_in_system() -> None:
         assert "full_rulebook" in case_e.description
     finally:
         val_idx.close()
+
+
+def test_small_db_fast_path_preserves_all_active_columns_and_skips_empty() -> None:
+    """Verify small_db_fast_path never drops active columns (including parenthesized/keyword names) while skipping EMPTY."""
+    metadata, raw_profile = _build_sample_schema()
+    metadata["orders.empty_note"] = _make_col_meta(
+        "orders",
+        "empty_note",
+        data_format="EMPTY",
+        samples=[],
+    )
+    metadata["orders.Đơn vị (tính)"] = _make_col_meta(
+        "orders",
+        "Đơn vị (tính)",
+        data_format="STRING",
+        samples=["gói", "thùng"],
+    )
+    metadata["orders.Date order"] = _make_col_meta(
+        "orders",
+        "Date order",
+        data_format="ISO_DATE",
+        samples=["2026-06-01"],
+    )
+    val_idx, vec_idx = _build_indexers(metadata)
+    try:
+        # Stub SQL only references 2 columns (omitting e.g. orders.total_amount and special-char cols)
+        stub_llm = _StubSQLEngine(
+            wave_responses=[
+                ['SELECT T1."order_id" FROM "orders" AS T1 WHERE T1."status" = \'Hoàn thành\';']
+            ]
+        )
+        builder = SchemaContextBuilder(small_db_max_cols=25, enable_small_db_fast_path=True)
+        linker = TaskAlignedSchemaLinker(
+            llm_engine=stub_llm,
+            context_builder=builder,
+            max_retries=0,
+        )
+        results = linker.link_batch(
+            [{"id": "q_small", "question": "Tổng doanh thu?", "as_of_date": "2026-06-01"}],
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            cases="ce",
+        )
+        res = results[0]
+        assert res.small_db_fast_path is True
+        expected_active = {k for k, v in metadata.items() if v.get("data_format") != "EMPTY"}
+        assert expected_active.issubset(res.canonical_schema)
+        assert "orders.Đơn vị (tính)" in res.canonical_schema
+        assert "orders.Date order" in res.canonical_schema
+        assert "orders.empty_note" not in res.canonical_schema
+    finally:
+        val_idx.close()
+
 
 

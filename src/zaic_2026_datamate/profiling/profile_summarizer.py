@@ -151,17 +151,28 @@ def _clean_minimal_summary(
     return f'Cột "{col_name}" thuộc bảng "{table_name}".'
 
 
+def format_full_readme(
+    business_readme: str,
+    max_chars: int = DEFAULT_MAX_README_CHARS,
+) -> str:
+    """Return NFC-normalized full business README bounded to ``max_chars`` (or empty string)."""
+    if not business_readme or max_chars <= 0:
+        return ""
+    normalized = unicodedata.normalize("NFC", business_readme).strip()
+    if not normalized:
+        return ""
+    if len(normalized) > max_chars:
+        return f"{normalized[:max_chars].rstrip()}\n...(đã rút gọn do vượt giới hạn độ dài)"
+    return normalized
+
+
 def _prepare_readme(
     business_readme: str,
     max_chars: int = DEFAULT_MAX_README_CHARS,
 ) -> str:
     """Normalize and bound business_readme text for prompt injection."""
-    normalized = unicodedata.normalize("NFC", business_readme).strip()
-    if not normalized:
-        return _EMPTY_README_PLACEHOLDER
-    if len(normalized) > max_chars:
-        return f"{normalized[:max_chars].rstrip()}\n...(đã rút gọn do vượt giới hạn độ dài)"
-    return normalized
+    formatted = format_full_readme(business_readme, max_chars=max_chars)
+    return formatted if formatted else _EMPTY_README_PLACEHOLDER
 
 
 def _sanitize_sample_value(
@@ -538,10 +549,11 @@ def create_engine(
 ) -> VLLMEngine:
     """Create a mode-configured VLLMEngine for local or production environments.
 
-    - Mode 'summarize' (default): DEFAULT_SUMMARY_MODEL (Qwen/Qwen3-1.7B),
+    - Mode 'summarize' (default): DEFAULT_SUMMARY_MODEL (RedHatAI/Qwen3.5-9B-FP8-dynamic),
       DEFAULT_SUMMARY_GPU_UTIL (0.75), max_model_len=8192, no ReasoningConfig, non-thinking chat.
-    - Mode 'sql_gen': DEFAULT_PROD_MODEL (Qwen/Qwen3.5-9B) in production or DEFAULT_LOCAL_MODEL
-      (Qwen/Qwen3-1.7B) when local=True, max_model_len=16384, <think>/</think> ReasoningConfig enabled.
+    - Mode 'sql_gen': DEFAULT_PROD_MODEL (RedHatAI/Qwen3.5-9B-FP8-dynamic) in production or
+      DEFAULT_LOCAL_MODEL (Qwen/Qwen3-1.7B-FP8) when local=True, max_model_len=16384,
+      <think>/</think> ReasoningConfig enabled.
     - Local mode (local=True): always uses DEFAULT_LOCAL_MODEL and DEFAULT_LOCAL_GPU_UTIL.
     """
     validated_mode = _validate_mode(mode)
@@ -843,5 +855,6 @@ __all__ = [
     "ProfileLLMSummarizer",
     "VLLMEngine",
     "create_engine",
+    "format_full_readme",
     "load_business_readme",
 ]

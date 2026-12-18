@@ -421,9 +421,9 @@ def test_create_engine_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_llm_cls = MagicMock(return_value=MagicMock())
     monkeypatch.setattr(vllm, "LLM", fake_llm_cls)
 
-    # Prod/Colab summarize -> DEFAULT_SUMMARY_MODEL (Qwen3-1.7B) with summary GPU util
+    # Prod/Colab summarize -> DEFAULT_SUMMARY_MODEL (RedHatAI/Qwen3.5-9B-FP8-dynamic) with summary GPU util
     prod_sum = create_engine()
-    assert prod_sum.model_name == DEFAULT_SUMMARY_MODEL
+    assert prod_sum.model_name == DEFAULT_SUMMARY_MODEL == DEFAULT_PROD_MODEL == "RedHatAI/Qwen3.5-9B-FP8-dynamic"
     assert prod_sum.gpu_memory_utilization == DEFAULT_SUMMARY_GPU_UTIL == 0.75
     assert prod_sum.mode == "summarize"
     assert prod_sum.max_model_len == DEFAULT_SUMMARY_LLM_MAX_LENGTH
@@ -756,3 +756,19 @@ def test_summarizer_real_biz_101_smoke() -> None:
     ngay_thang = processed["ban_hang.Ngày tháng"]
     assert any(j["target"] == "calendar.date" for j in ngay_thang["join_candidates"])
     assert "llm_hint" not in ngay_thang
+
+
+def test_minimal_profile_prompt_contains_flexible_readme_and_anti_conflation_rules() -> None:
+    """Verify updated MINIMAL_PROFILE_SYSTEM_PROMPT enforces README alignment and anti-conflation."""
+    from zaic_2026_datamate.constants import MINIMAL_PROFILE_SYSTEM_PROMPT
+    from zaic_2026_datamate.profiling.profile_summarizer import format_full_readme
+
+    assert "Tuân thủ linh hoạt <business_readme>" in MINIMAL_PROFILE_SYSTEM_PROMPT
+    assert "Chống nhầm lẫn giữa các cột cùng bảng" in MINIMAL_PROFILE_SYSTEM_PROMPT
+    assert "Bắt đầu trực tiếp bằng cụm Cột <tên_cột>" in MINIMAL_PROFILE_SYSTEM_PROMPT
+
+    full = format_full_readme("  # README\n## Cột\n- Thanh tien: sau giảm\n", max_chars=200)
+    assert "## Cột" in full
+    assert "Thanh tien: sau giảm" in full
+    assert format_full_readme("   ") == ""
+

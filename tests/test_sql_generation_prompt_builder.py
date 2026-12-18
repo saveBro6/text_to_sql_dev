@@ -112,10 +112,10 @@ def test_tier2_unquotes_both_canonical_and_quoted_schemas_and_skips_empty() -> N
     assert '"notes"' not in tier2
     assert "Unlinked" not in tier2
     assert (
-        '"status" (enum: \'Đã hoàn thành\', \'Đã hủy\', \'Đã trả hàng\', \'Đang giao\')'
+        '"status" (enum: \'Đã hoàn thành\', \'Đã hủy\', \'Đã trả hàng\', \'Đang giao\') — là trạng thái đơn.'
         in tier2
     )
-    assert '"order_date" [ISO_DATE]' in tier2
+    assert '"order_date" [ISO_DATE] — là ngày đặt.' in tier2
     # Default 10-sample cap renders all 8 distinct values of the enum column
     assert "'S8'" in tier2
 
@@ -146,7 +146,8 @@ def test_system_prompt_contains_cot_full_rulebook_readme_conventions_and_is_byte
     assert SQL_GENERATION_SYSTEM_PROMPT.strip() in sys_prompt_1
     assert rulebook in sys_prompt_1
     assert "Chỉ tính đơn có status = 'Đã hoàn thành'." in sys_prompt_1
-    assert "File dữ liệu" not in sys_prompt_1
+    assert "## File dữ liệu" in sys_prompt_1
+    assert "- Orders.csv: order_id, amount, status" in sys_prompt_1
 
 
 def test_build_sql_generation_messages_four_blocks_and_empty_fallback() -> None:
@@ -163,6 +164,8 @@ def test_build_sql_generation_messages_four_blocks_and_empty_fallback() -> None:
         processed_metadata=meta,
         rulebook_text="Rule A",
         business_readme="## Quy Ước\nGhi chú B",
+        small_db_max_cols=0,
+        tier1_full_table_max_cols=0,
     )
     msgs_2 = build_sql_generation_messages(
         question="Số đơn tháng 4?",
@@ -171,6 +174,8 @@ def test_build_sql_generation_messages_four_blocks_and_empty_fallback() -> None:
         processed_metadata=meta,
         rulebook_text="Rule A",
         business_readme="## Quy Ước\nGhi chú B",
+        small_db_max_cols=0,
+        tier1_full_table_max_cols=0,
     )
 
     # Prefix caching invariant: system message is byte-identical across questions
@@ -282,4 +287,126 @@ def test_build_date_anchors_block_boundaries_and_invalid() -> None:
 
     assert build_date_anchors_block("") == ""
     assert build_date_anchors_block("not-a-date") == ""
+
+
+def test_tier1_full_promotion_small_db_and_small_linked_tables_with_enriched_tier2() -> None:
+    """Verify small DBs & <=20-col linked tables promote to Tier 1 while wide tables emit enriched Tier 2."""
+    # 1. Small DB (<= 25 active cols) promotes ALL active non-EMPTY cols into Tier 1 (omitting Tier 2),
+    #    preserving parenthesized and SQL-keyword column names verbatim without truncation.
+    small_meta = _sample_metadata()
+    small_meta["Orders.Đơn vị (tính)"] = {
+        "table_name": "Orders",
+        "col_name": "Đơn vị (tính)",
+        "sqlite_type": "TEXT",
+        "data_format": "STRING",
+        "distinct_count": 3,
+        "top_10_samples": {"gói": 10, "thùng": 5, "lon": 2},
+        "minimal_profile": 'Cột "Đơn vị (tính)" biểu thị đơn vị tính.',
+        "maximal_profile": 'Cột "Đơn vị (tính)" biểu thị đơn vị tính.',
+    }
+    small_meta["Orders.Date order"] = {
+        "table_name": "Orders",
+        "col_name": "Date order",
+        "sqlite_type": "TEXT",
+        "data_format": "ISO_DATE",
+        "distinct_count": 30,
+        "minimal_profile": 'Cột "Date order" là ngày đặt.',
+        "maximal_profile": 'Cột "Date order" là ngày đặt.',
+    }
+    small_raw = {
+        "tables": {
+            "Orders": {
+                "row_count": 2,
+                "sample_rows": [
+                    {
+                        "order_id": "ORD01",
+                        "amount": 100000,
+                        "status": "Đã hoàn thành",
+                        "order_date": "2026-03-01",
+                        "channel": "S1",
+                        "Đơn vị (tính)": "thùng",
+                        "Date order": "2026-03-01",
+                    }
+                ],
+                "columns": {},
+            }
+        }
+    }
+    link_res = SchemaLinkingResult(
+        final_linked_schema={'"Orders"."order_id"'},
+        canonical_schema={"Orders.order_id"},
+    )
+    small_msgs = build_sql_generation_messages(
+        question="Doanh thu tháng 3?",
+        as_of_date="2026-03-31",
+        linking_result=link_res,
+        processed_metadata=small_meta,
+        raw_profile=small_raw,
+    )
+    small_user = small_msgs[1]["content"]
+    assert '"amount"' in small_user
+    assert '"status"' in small_user
+    assert '"Đơn vị (tính)" TEXT' in small_user
+    assert '"Đơn vị (tính"' not in small_user
+    assert '"Date order" TEXT' in small_user
+    assert '"notes"' not in small_user  # EMPTY column excluded
+    assert '-- Sample rows ("Orders"):' in small_user
+    assert "Các cột khác trong các bảng liên quan" not in small_user
+
+    # 2. Large DB (> 25 active cols): small linked table (<= 20 cols) promoted to Tier 1,
+    #    wide linked table (> 20 cols) emits remaining cols in Tier 2 with enum<=25 + descriptions
+    large_meta: dict[str, dict] = {}
+    for i in range(24):
+        large_meta[f"WideTbl.col_{i}"] = {
+            "table_name": "WideTbl",
+            "col_name": f"col_{i}",
+            "sqlite_type": "INTEGER",
+            "data_format": "INTEGER",
+            "distinct_count": 100,
+            "minimal_profile": f'Cột "col_{i}" là chỉ số số học {i}.',
+            "maximal_profile": f'Cột "col_{i}" là chỉ số số học {i}.',
+        }
+    large_meta["WideTbl.unit_col"] = {
+        "table_name": "WideTbl",
+        "col_name": "unit_col",
+        "sqlite_type": "TEXT",
+        "data_format": "STRING",
+        "distinct_count": 16,
+        "top_10_samples": {"gói": 50, "thùng": 20, "lon": 15},
+        "minimal_profile": 'Cột "unit_col" biểu thị đơn vị tính bán hàng.',
+        "maximal_profile": 'Cột "unit_col" biểu thị đơn vị tính bán hàng.',
+    }
+    for j in range(5):
+        large_meta[f"SmallTbl.s_{j}"] = {
+            "table_name": "SmallTbl",
+            "col_name": f"s_{j}",
+            "sqlite_type": "TEXT",
+            "data_format": "STRING",
+            "distinct_count": 10,
+            "minimal_profile": f'Cột "s_{j}" thuộc bảng nhỏ.',
+            "maximal_profile": f'Cột "s_{j}" thuộc bảng nhỏ.',
+        }
+
+    large_link = SchemaLinkingResult(
+        final_linked_schema={'"WideTbl"."col_0"', '"SmallTbl"."s_0"'},
+        canonical_schema={"WideTbl.col_0", "SmallTbl.s_0"},
+    )
+    large_msgs = build_sql_generation_messages(
+        question="Kiểm tra bảng rộng và bảng nhỏ",
+        as_of_date="2026-03-31",
+        linking_result=large_link,
+        processed_metadata=large_meta,
+    )
+    large_user = large_msgs[1]["content"]
+    t1_part, t2_part = large_user.split(
+        "Các cột khác trong các bảng liên quan (dự phòng nếu cần lọc/nhóm thêm):"
+    )
+    # All 5 cols of SmallTbl promoted to Tier 1; none left for Tier 2
+    for j in range(5):
+        assert f'"s_{j}"' in t1_part
+    assert '"SmallTbl"' not in t2_part
+    # WideTbl unlinked enum (distinct_count=16 <= 25) rendered in Tier 2 with enum values + desc
+    assert '"unit_col" (enum: \'gói\', \'thùng\', \'lon\') — biểu thị đơn vị tính bán hàng.' in t2_part
+    assert '"col_1" [INTEGER] — là chỉ số số học 1.' in t2_part
+
 

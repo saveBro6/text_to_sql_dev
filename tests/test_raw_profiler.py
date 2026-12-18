@@ -1325,5 +1325,50 @@ def test_clean_order_status_respects_rulebook_canonical_spelling(
     assert top_keys == {"hoàn thành", "hủy", "trả hàng", "đang giao"}
 
 
+def test_raw_profiler_extracts_deterministic_diverse_sample_rows(tmp_path: Path) -> None:
+    """Verify diverse sample rows capture categorical variants, numeric divergence, and truncation."""
+    long_note = "Ghi chú rất dài vượt quá giới hạn ký tự cho phép trên mỗi ô dữ liệu mẫu"
+    df = pl.DataFrame(
+        {
+            "order_id": [f"ORD{i:03d}" for i in range(1, 9)],
+            "status": ["Xong", "Xong", "Xong", "Đã hủy", "Đổi trả", "Xong", "Xong", "Xong"],
+            "unit": ["lon", "lon", "thùng", "lon", "lốc", "lon", "thùng", "lon"],
+            "qty": [1, 2, 1, 1, 1, 3, 1, 1],
+            "base_qty": [1, 2, 24, 1, 6, 3, 24, 1],
+            "unit_price": [10000, 10000, 240000, 10000, 60000, 10000, 240000, 10000],
+            "line_total": [10000, 20000, 240000, 10000, 60000, 30000, 228000, 10000],
+            "note": [long_note] * 8,
+        }
+    )
+    db_path = _make_db(
+        tmp_path,
+        "diverse_samples",
+        {"sales": df},
+        create_views=False,
+    )
+
+    p1 = RawDatabaseProfiler(db_path=db_path, clean_db=False).profile_database()
+    p2 = RawDatabaseProfiler(db_path=db_path, clean_db=False).profile_database()
+
+    rows_1 = p1["tables"]["sales"]["sample_rows"]
+    rows_2 = p2["tables"]["sales"]["sample_rows"]
+    assert rows_1 == rows_2
+    assert len(rows_1) == 4
+    # Must capture distinct categorical units and numeric divergence (qty != base_qty and discounted line_total)
+    units_seen = {r["unit"] for r in rows_1}
+    assert len(units_seen) >= 2
+    assert any(r["qty"] != r["base_qty"] for r in rows_1)
+    assert any(r["line_total"] != r["qty"] * r["unit_price"] for r in rows_1)
+    # Long string cells are truncated cleanly
+    assert all(isinstance(r["note"], str) and r["note"].endswith("...") for r in rows_1)
+
+    # Empty table produces empty sample_rows cleanly
+    empty_df = pl.DataFrame(schema={"id": pl.Int64, "name": pl.String})
+    empty_db = _make_db(tmp_path, "empty_samples", {"empty_tbl": empty_df}, create_views=False)
+    empty_prof = RawDatabaseProfiler(db_path=empty_db, clean_db=False).profile_database()
+    assert empty_prof["tables"]["empty_tbl"]["sample_rows"] == []
+
+
+
 
 

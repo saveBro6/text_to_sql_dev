@@ -10,16 +10,22 @@ from typing import Any
 
 from zaic_2026_datamate.constants import (
     DEFAULT_DDL_MAX_SAMPLE_CHARS,
+    DEFAULT_MAX_README_CHARS,
+    DEFAULT_SMALL_DB_MAX_COLS,
+    DEFAULT_TIER1_FULL_TABLE_MAX_COLS,
+    DEFAULT_TIER2_DESC_MAX_CHARS,
     DEFAULT_TIER2_ENUM_MAX_DISTINCT,
     DEFAULT_TIER2_ENUM_MAX_SAMPLES,
     SQL_GENERATION_SYSTEM_PROMPT,
     SQL_SELF_CORRECTION_USER_TEMPLATE,
 )
 from zaic_2026_datamate.ingestion.sql_utils import quote_ident
-from zaic_2026_datamate.profiling.profile_summarizer import ChatMessage
+from zaic_2026_datamate.profiling.profile_summarizer import (
+    ChatMessage,
+    format_full_readme,
+)
 from zaic_2026_datamate.schema_linking.context_builder import (
     SchemaContextBuilder,
-    extract_readme_business_notes,
 )
 from zaic_2026_datamate.schema_linking.ddl_formatter import (
     extract_column_dict,
@@ -113,12 +119,68 @@ def _get_raw_tables_map(raw_profile: dict[str, Any] | None) -> dict[str, dict[st
     return result
 
 
+def _extract_tier2_compact_desc(
+    col_name: str,
+    col_meta: dict[str, Any],
+    max_chars: int = DEFAULT_TIER2_DESC_MAX_CHARS,
+) -> str:
+    """Extract a concise sanitized semantic description for a Tier-2 backup column."""
+    if max_chars <= 0:
+        return ""
+    raw = col_meta.get("minimal_profile") or ""
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    cleaned = sanitize_sql_comment(raw)
+    # Strip redundant leading 'Cột "<col_name>" ' or 'Cột <col_name> ' prefix
+    prefix_re = re.compile(
+        rf'^Cột\s+"?{re.escape(col_name)}"?\s*',
+        re.IGNORECASE,
+    )
+    cleaned = prefix_re.sub("", cleaned).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > max_chars:
+        return f"{cleaned[:max_chars].rstrip()}..."
+    return cleaned
+
+
+def _get_active_table_columns(
+    processed_metadata: dict[str, Any],
+    raw_profile: dict[str, Any] | None = None,
+) -> dict[str, set[str]]:
+    """Group all active non-EMPTY columns by table as SQL-quoted ``"table"."col"`` strings."""
+    all_cols = SchemaContextBuilder().get_all_tables_and_columns(
+        processed_metadata,
+        raw_profile=raw_profile,
+    )
+    col_dict = extract_column_dict(processed_metadata)
+    raw_tables = _get_raw_tables_map(raw_profile)
+    by_table: dict[str, set[str]] = {}
+    for col_key in all_cols:
+        if "." not in col_key:
+            continue
+        tbl_name, col_name = col_key.split(".", 1)
+        col_meta = col_dict.get(col_key, {})
+        raw_col_meta = raw_tables.get(tbl_name, {}).get(col_name, {})
+        fmt = str(
+            (col_meta.get("data_format") if isinstance(col_meta, dict) else "")
+            or (raw_col_meta.get("data_format") if isinstance(raw_col_meta, dict) else "")
+            or ""
+        ).strip().upper()
+        if fmt == "EMPTY":
+            continue
+        quoted_key = f"{quote_ident(tbl_name)}.{quote_ident(col_name)}"
+        by_table.setdefault(tbl_name, set()).add(quoted_key)
+    return by_table
+
+
 def format_tier2_remaining_columns(
     canonical_schema: Iterable[str],
     processed_metadata: dict[str, Any],
     raw_profile: dict[str, Any] | None = None,
     max_enum_distinct: int = DEFAULT_TIER2_ENUM_MAX_DISTINCT,
     max_enum_samples: int = DEFAULT_TIER2_ENUM_MAX_SAMPLES,
+    max_desc_chars: int = DEFAULT_TIER2_DESC_MAX_CHARS,
 ) -> str:
     """Format non-linked remaining columns of linked tables in compact 1-line-per-table form.
 
@@ -190,6 +252,12 @@ def format_tier2_remaining_columns(
             )
 
             quoted_col = quote_ident(col_name)
+            desc = _extract_tier2_compact_desc(
+                col_name=col_name,
+                col_meta=col_meta,
+                max_chars=max_desc_chars,
+            )
+            desc_suffix = f" — {desc}" if desc else ""
             if 1 < distinct_count <= max_enum_distinct:
                 samples = extract_tier2_sample_values(
                     col_meta,
@@ -197,7 +265,9 @@ def format_tier2_remaining_columns(
                     max_samples=max_enum_samples,
                 )
                 if samples:
-                    rendered_cols.append(f"{quoted_col} (enum: {', '.join(samples)})")
+                    rendered_cols.append(
+                        f"{quoted_col} (enum: {', '.join(samples)}){desc_suffix}"
+                    )
                     continue
 
             display_format = (
@@ -208,7 +278,7 @@ def format_tier2_remaining_columns(
                     or "TEXT"
                 ).strip()
             )
-            rendered_cols.append(f"{quoted_col} [{display_format}]")
+            rendered_cols.append(f"{quoted_col} [{display_format}]{desc_suffix}")
 
         if rendered_cols:
             lines.append(
@@ -286,8 +356,8 @@ def build_sql_system_prompt(
     Combines:
       1. 5-step CoT + TYPE/SQL output contract (``SQL_GENERATION_SYSTEM_PROMPT``).
       2. Full split ``rulebook.md`` (without top-k truncation).
-      3. Business conventions extracted from ``README.md`` via
-         ``extract_readme_business_notes`` (excluding schema table/column listings).
+      3. Full NFC-normalized business ``README.md`` (bounded by ``DEFAULT_MAX_README_CHARS``,
+         preserving verbatim table/column definitions and conventions).
     """
     sections: list[str] = [SQL_GENERATION_SYSTEM_PROMPT.strip()]
 
@@ -295,10 +365,14 @@ def build_sql_system_prompt(
     if cleaned_rulebook:
         sections.append(f"Quy tắc nghiệp vụ (Rulebook):\n{cleaned_rulebook}")
 
-    readme_notes = extract_readme_business_notes(business_readme).strip()
-    if readme_notes:
+    full_readme = format_full_readme(
+        business_readme,
+        max_chars=DEFAULT_MAX_README_CHARS,
+    )
+    if full_readme:
         sections.append(
-            f"Quy ước nghiệp vụ doanh nghiệp (từ README):\n{readme_notes}"
+            "Tài liệu mô tả dữ liệu & Quy ước nghiệp vụ doanh nghiệp (nguyên văn README):\n"
+            f"{full_readme}"
         )
 
     return "\n\n".join(sections)
@@ -316,12 +390,20 @@ def build_sql_generation_messages(
     system_prompt: str | None = None,
     max_enum_distinct: int = DEFAULT_TIER2_ENUM_MAX_DISTINCT,
     max_enum_samples: int = DEFAULT_TIER2_ENUM_MAX_SAMPLES,
+    max_tier2_desc_chars: int = DEFAULT_TIER2_DESC_MAX_CHARS,
+    small_db_max_cols: int = DEFAULT_SMALL_DB_MAX_COLS,
+    tier1_full_table_max_cols: int = DEFAULT_TIER1_FULL_TABLE_MAX_COLS,
 ) -> list[ChatMessage]:
     """Assemble the initial ``[system, user]`` chat messages for SQL generation.
 
     Uses a 2-tier schema layout inside the user prompt:
-      - Tier 1: Maximal SQLite DDL of linked columns + grounded literals.
-      - Tier 2: Compact remaining columns of the linked tables.
+      - Tier 1: Maximal SQLite DDL (with sample rows) of linked columns + grounded literals.
+        On small databases (``<= small_db_max_cols`` active columns) or ``small_db_fast_path``,
+        all active non-EMPTY columns are promoted to Tier 1. On larger databases, any linked
+        table with ``<= tier1_full_table_max_cols`` active non-EMPTY columns also has all of
+        its active columns promoted to Tier 1 to prevent dropping critical metrics/units.
+      - Tier 2: Compact remaining columns (with enum hints and concise descriptions) for
+        wide linked tables (``> tier1_full_table_max_cols`` active columns).
     Falls back to all active columns in Tier 1 (omitting Tier 2) if schema linking
     returned an empty schema.
     """
@@ -334,28 +416,59 @@ def build_sql_generation_messages(
         )
     )
 
+    active_by_table = _get_active_table_columns(
+        processed_metadata,
+        raw_profile=raw_profile,
+    )
+    all_active_cols: set[str] = set().union(*active_by_table.values()) if active_by_table else set()
+
     if linking_result.final_linked_schema:
-        tier1_ddl = linking_result.format_for_sql_generation(
+        if linking_result.small_db_fast_path or (
+            small_db_max_cols > 0 and 0 < len(all_active_cols) <= small_db_max_cols
+        ):
+            tier1_cols = set(all_active_cols) | set(linking_result.final_linked_schema)
+        else:
+            tier1_cols = set(linking_result.final_linked_schema)
+            if tier1_full_table_max_cols > 0:
+                linked_tables: set[str] = set()
+                for entry in linking_result.canonical_schema or linking_result.final_linked_schema:
+                    tbl_name, col_name = clean_candidate_field(str(entry))
+                    if tbl_name and col_name:
+                        linked_tables.add(tbl_name)
+                for tbl_name in linked_tables:
+                    tbl_active = active_by_table.get(tbl_name, set())
+                    if 0 < len(tbl_active) <= tier1_full_table_max_cols:
+                        tier1_cols.update(tbl_active)
+
+        tier1_ddl = SchemaPostProcessor.format_for_sql_generation(
+            tier1_cols,
             processed_metadata,
             raw_profile=raw_profile,
-        )
-        tier2_source = (
-            linking_result.canonical_schema or linking_result.final_linked_schema
+            grounded_literals=linking_result.grounded_literals,
         )
         tier2_text = format_tier2_remaining_columns(
-            tier2_source,
+            tier1_cols,
             processed_metadata,
             raw_profile=raw_profile,
             max_enum_distinct=max_enum_distinct,
             max_enum_samples=max_enum_samples,
+            max_desc_chars=max_tier2_desc_chars,
         )
     else:
-        all_cols = SchemaContextBuilder().get_all_tables_and_columns(
-            processed_metadata,
-            raw_profile=raw_profile,
-        )
+        if all_active_cols:
+            fallback_cols = all_active_cols
+        else:
+            raw_all_cols = SchemaContextBuilder().get_all_tables_and_columns(
+                processed_metadata,
+                raw_profile=raw_profile,
+            )
+            fallback_cols = {
+                f"{quote_ident(k.split('.', 1)[0])}.{quote_ident(k.split('.', 1)[1])}"
+                for k in raw_all_cols
+                if "." in k
+            }
         tier1_ddl = SchemaPostProcessor.format_for_sql_generation(
-            all_cols,
+            fallback_cols,
             processed_metadata,
             raw_profile=raw_profile,
             grounded_literals=linking_result.grounded_literals,

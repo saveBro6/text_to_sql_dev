@@ -7,16 +7,19 @@ using exact Polars set containment with MinHash fallback for very large cardinal
 
 from __future__ import annotations
 
+import math
+import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 import polars as pl
 from datasketch import MinHash
 
 from zaic_2026_datamate.constants import (
     DATE_FORMATS,
+    DEFAULT_CALENDAR_SAMPLE_ROWS,
     DEFAULT_CLEAN_MIN_PARSE_RATIO,
     DEFAULT_EXACT_JOIN_MAX_DISTINCT,
     DEFAULT_JOIN_CONTAINMENT_THRESHOLD,
@@ -24,6 +27,9 @@ from zaic_2026_datamate.constants import (
     DEFAULT_LOW_CARDINALITY_JOIN_LIMIT,
     DEFAULT_MAX_SAMPLE_VALUES,
     DEFAULT_NUM_PERM,
+    DEFAULT_SAMPLE_ROW_CANDIDATE_POOL,
+    DEFAULT_SAMPLE_ROW_MAX_CELL_CHARS,
+    DEFAULT_TABLE_SAMPLE_ROWS,
     ISO_DATE_REGEX,
     ISO_DATETIME_REGEX,
     MONETARY_MULTIPLE_MODULO,
@@ -72,6 +78,7 @@ class TableProfile(TypedDict):
     source_tables: list[str]
     columns: dict[str, ColumnProfile]
     note: str | None
+    sample_rows: list[dict[str, Any]]
 
 
 class UndocumentedJoin(TypedDict):
@@ -108,6 +115,270 @@ class _JoinColumnEntry:
     is_unique: bool
     unique_series: pl.Series | None
     minhash: MinHash | None
+
+
+_SAMPLE_ROW_WHITESPACE_RE: re.Pattern[str] = re.compile(r"\s+")
+_MAX_DIVERSITY_STR_COLS: int = 6
+_MAX_DIVERSITY_NUM_COLS: int = 6
+_MAX_DIVERSITY_PATTERNS: int = 8
+
+
+def _sanitize_sample_cell(value: Any, max_chars: int) -> Any:
+    """Convert a Polars cell value into a bounded, JSON-safe primitive."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return value
+        return str(value)
+    if isinstance(value, bytes):
+        text = value.hex()
+    else:
+        text = _SAMPLE_ROW_WHITESPACE_RE.sub(" ", str(value)).strip()
+    if max_chars > 0 and len(text) > max_chars:
+        return f"{text[:max_chars].rstrip()}..."
+    return text
+
+
+def _discover_numeric_divergence_patterns(
+    pool_df: pl.DataFrame,
+    numeric_cols: list[str],
+) -> list[list[bool]]:
+    """Detect data-agnostic cross-column numeric divergence patterns in the candidate pool.
+
+    Finds column pairs that are equal on some rows yet diverge on others (e.g., base vs
+    converted quantities) and triples where ``c_prod == c_a * c_b`` holds on most rows
+    yet diverges on a subset (e.g., discounted line totals), without any column-name hints.
+    """
+    if len(numeric_cols) < 2 or pool_df.height < 2:
+        return []
+
+    float_cols: dict[str, pl.Series] = {}
+    for col in numeric_cols[:_MAX_DIVERSITY_NUM_COLS]:
+        try:
+            float_cols[col] = pool_df[col].cast(pl.Float64, strict=False)
+        except pl.exceptions.PolarsError:
+            continue
+
+    cols = list(float_cols.keys())
+    if len(cols) < 2:
+        return []
+
+    patterns: list[list[bool]] = []
+    seen_masks: set[tuple[bool, ...]] = set()
+
+    def _register_mask(mask_series: pl.Series) -> None:
+        if len(patterns) >= _MAX_DIVERSITY_PATTERNS:
+            return
+        mask = [bool(v) for v in mask_series.fill_null(False).to_list()]
+        key = tuple(mask)
+        if key not in seen_masks and any(mask):
+            seen_masks.add(key)
+            patterns.append(mask)
+
+    # 1. Pairwise equality/inequality divergence (e.g. raw quantity vs base-unit quantity)
+    for idx_a in range(len(cols)):
+        if len(patterns) >= _MAX_DIVERSITY_PATTERNS:
+            break
+        s_a = float_cols[cols[idx_a]]
+        for idx_b in range(idx_a + 1, len(cols)):
+            if len(patterns) >= _MAX_DIVERSITY_PATTERNS:
+                break
+            s_b = float_cols[cols[idx_b]]
+            both_valid = s_a.is_not_null() & s_b.is_not_null()
+            valid_count = int(both_valid.sum() or 0)
+            if valid_count < 2:
+                continue
+            diff = (s_a - s_b).abs()
+            eq_mask = both_valid & (diff <= 1e-9)
+            neq_mask = both_valid & (diff > 1e-9)
+            eq_cnt = int(eq_mask.sum() or 0)
+            neq_cnt = int(neq_mask.sum() or 0)
+            if eq_cnt > 0 and neq_cnt > 0:
+                _register_mask(neq_mask)
+
+    # 2. Multiplicative divergence (e.g. line total < unit_price * qty on discounted rows)
+    if len(cols) >= 3 and len(patterns) < _MAX_DIVERSITY_PATTERNS:
+        for idx_a in range(len(cols)):
+            if len(patterns) >= _MAX_DIVERSITY_PATTERNS:
+                break
+            s_a = float_cols[cols[idx_a]]
+            for idx_b in range(idx_a + 1, len(cols)):
+                if len(patterns) >= _MAX_DIVERSITY_PATTERNS:
+                    break
+                s_b = float_cols[cols[idx_b]]
+                prod = s_a * s_b
+                for idx_c in range(len(cols)):
+                    if idx_c == idx_a or idx_c == idx_b:
+                        continue
+                    if len(patterns) >= _MAX_DIVERSITY_PATTERNS:
+                        break
+                    s_c = float_cols[cols[idx_c]]
+                    all_valid = (
+                        s_a.is_not_null()
+                        & s_b.is_not_null()
+                        & s_c.is_not_null()
+                        & (prod != 0.0)
+                    )
+                    valid_count = int(all_valid.sum() or 0)
+                    if valid_count < 3:
+                        continue
+                    rel_tol = prod.abs() * 1e-6 + 1e-6
+                    diff = (s_c - prod).abs()
+                    eq_mask = all_valid & (diff <= rel_tol)
+                    neq_mask = all_valid & (diff > rel_tol)
+                    eq_cnt = int(eq_mask.sum() or 0)
+                    neq_cnt = int(neq_mask.sum() or 0)
+                    if eq_cnt / valid_count >= 0.50 and neq_cnt > 0:
+                        _register_mask(neq_mask)
+
+    return patterns
+
+
+def _extract_diverse_sample_rows(
+    df: pl.DataFrame,
+    columns_meta: dict[str, ColumnProfile],
+    *,
+    max_rows: int = DEFAULT_TABLE_SAMPLE_ROWS,
+    candidate_pool: int = DEFAULT_SAMPLE_ROW_CANDIDATE_POOL,
+    max_cell_chars: int = DEFAULT_SAMPLE_ROW_MAX_CELL_CHARS,
+) -> list[dict[str, Any]]:
+    """Select deterministic, diverse representative rows from a table without column-name hints.
+
+    Prioritizes complete rows that maximize coverage across low-cardinality categorical
+    columns and cross-column numeric divergence patterns.
+    """
+    if df.height == 0 or max_rows <= 0 or not df.columns:
+        return []
+
+    pool_df = df.head(max(1, int(candidate_pool)))
+    n_rows = pool_df.height
+    target_k = min(int(max_rows), n_rows)
+
+    low_card_str_cols = sorted(
+        [
+            col
+            for col in pool_df.columns
+            if col in columns_meta
+            and columns_meta[col].get("data_format") in ("STRING", "FIXED_CODE")
+            and 2 <= int(columns_meta[col].get("distinct_count", 0) or 0) <= 30
+            and not bool(columns_meta[col].get("is_unique", False))
+        ],
+        key=lambda c: (
+            int(columns_meta[c].get("distinct_count", 0) or 0),
+            pool_df.columns.index(c),
+        ),
+    )[:_MAX_DIVERSITY_STR_COLS]
+
+    numeric_cols = [
+        col
+        for col in pool_df.columns
+        if col in columns_meta
+        and columns_meta[col].get("data_format") in ("INTEGER", "REAL")
+        and int(columns_meta[col].get("distinct_count", 0) or 0) >= 2
+    ][:_MAX_DIVERSITY_NUM_COLS]
+
+    div_patterns = _discover_numeric_divergence_patterns(pool_df, numeric_cols)
+
+    non_null_counts: list[int] = [
+        int(v)
+        for v in pool_df.select(
+            pl.sum_horizontal(
+                [pl.col(c).is_not_null().cast(pl.Int32) for c in pool_df.columns]
+            ).alias("_nn")
+        )["_nn"].to_list()
+    ]
+    max_nn = max(non_null_counts) if non_null_counts else 0
+
+    str_col_vals: dict[str, list[str | None]] = {
+        col: [
+            str(v) if v is not None else None
+            for v in pool_df[col].cast(pl.String).to_list()
+        ]
+        for col in low_card_str_cols
+    }
+
+    selected_indices: list[int] = []
+    selected_set: set[int] = set()
+    seen_vals: dict[str, set[str]] = {col: set() for col in low_card_str_cols}
+    covered_patterns: set[int] = set()
+
+    # Row 0: earliest row with maximum non-null completeness
+    first_idx = max(range(n_rows), key=lambda r: (non_null_counts[r], -r))
+    selected_indices.append(first_idx)
+    selected_set.add(first_idx)
+    for col in low_card_str_cols:
+        val = str_col_vals[col][first_idx]
+        if val is not None:
+            seen_vals[col].add(val)
+    for p_idx, mask in enumerate(div_patterns):
+        if mask[first_idx]:
+            covered_patterns.add(p_idx)
+
+    # Subsequent rows: greedy max novelty across divergence patterns and categorical values
+    while len(selected_indices) < target_k:
+        best_idx: int | None = None
+        best_key: tuple[int, int, int] = (-1, -1, -n_rows - 1)
+        best_novelty = 0
+
+        for r in range(n_rows):
+            if r in selected_set:
+                continue
+            new_div = sum(
+                1
+                for p_idx, mask in enumerate(div_patterns)
+                if p_idx not in covered_patterns and mask[r]
+            )
+            new_str = sum(
+                1
+                for col in low_card_str_cols
+                if (val := str_col_vals[col][r]) is not None
+                and val not in seen_vals[col]
+            )
+            novelty = 3 * new_div + 2 * new_str
+            complete_bonus = 1 if non_null_counts[r] == max_nn else 0
+            cand_key = (novelty + complete_bonus, non_null_counts[r], -r)
+            if cand_key > best_key:
+                best_key = cand_key
+                best_idx = r
+                best_novelty = novelty
+
+        if best_idx is None:
+            break
+
+        # When no categorical/divergence novelty remains, spread picks deterministically across pool
+        if best_novelty == 0 and n_rows > target_k:
+            step = max(1, n_rows // target_k)
+            slot = len(selected_indices)
+            spread_target = min(n_rows - 1, slot * step)
+            for offset in range(n_rows):
+                cand = (spread_target + offset) % n_rows
+                if cand not in selected_set and non_null_counts[cand] == max_nn:
+                    best_idx = cand
+                    break
+
+        selected_indices.append(best_idx)
+        selected_set.add(best_idx)
+        for col in low_card_str_cols:
+            val = str_col_vals[col][best_idx]
+            if val is not None:
+                seen_vals[col].add(val)
+        for p_idx, mask in enumerate(div_patterns):
+            if mask[best_idx]:
+                covered_patterns.add(p_idx)
+
+    rows_dicts = pool_df[selected_indices].to_dicts()
+    return [
+        {
+            col: _sanitize_sample_cell(row.get(col), max_cell_chars)
+            for col in pool_df.columns
+        }
+        for row in rows_dicts
+    ]
 
 
 def _is_monetary_multiple_integer(non_null_int: pl.Series) -> bool:
@@ -312,6 +583,7 @@ class RawDatabaseProfiler:
             "source_tables": [],
             "columns": {},
             "note": "Split-level shared Solar-Lunar calendar lookup table.",
+            "sample_rows": [],
         }
         join_entries: list[_JoinColumnEntry] = []
 
@@ -329,6 +601,11 @@ class RawDatabaseProfiler:
             if j_entry is not None:
                 join_entries.append(j_entry)
 
+        table_profile["sample_rows"] = _extract_diverse_sample_rows(
+            df,
+            table_profile["columns"],
+            max_rows=DEFAULT_CALENDAR_SAMPLE_ROWS,
+        )
         return table_profile, join_entries
 
     def _resolve_cleaning_provenance(
@@ -418,6 +695,7 @@ class RawDatabaseProfiler:
             "source_tables": sources,
             "columns": {},
             "note": note,
+            "sample_rows": [],
         }
         join_entries: list[_JoinColumnEntry] = []
 
@@ -441,6 +719,16 @@ class RawDatabaseProfiler:
             if j_entry is not None:
                 join_entries.append(j_entry)
 
+        sample_limit = (
+            DEFAULT_CALENDAR_SAMPLE_ROWS
+            if entity_name.lower() == "calendar"
+            else DEFAULT_TABLE_SAMPLE_ROWS
+        )
+        table_profile["sample_rows"] = _extract_diverse_sample_rows(
+            df,
+            table_profile["columns"],
+            max_rows=sample_limit,
+        )
         return table_profile, join_entries
 
     def _profile_single_column(

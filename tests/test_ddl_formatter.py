@@ -716,3 +716,74 @@ def test_format_schema_ddl_minimal_profile_invalid_format_fallback_and_truncatio
     assert "  -- Values: " in ddl
 
 
+def test_format_schema_ddl_renders_projected_sample_rows_in_maximal_only() -> None:
+    """Verify sample rows render as valid SQL comments in maximal_profile and project subsetted columns."""
+    metadata: dict[str, Any] = {
+        "ban_hang.Nội dung": {
+            "minimal_profile": 'Cột "Nội dung" là tên hàng.',
+            "maximal_profile": 'Cột "Nội dung" là tên hàng.',
+            "sqlite_type": "TEXT",
+            "data_format": "STRING",
+        },
+        "ban_hang.Thanh tien": {
+            "minimal_profile": 'Cột "Thanh tien" là thành tiền sau giảm.',
+            "maximal_profile": 'Cột "Thanh tien" là thành tiền sau giảm.',
+            "sqlite_type": "INTEGER",
+            "data_format": "INTEGER",
+        },
+        "ban_hang.Ghi chu": {
+            "minimal_profile": 'Cột "Ghi chu" là ghi chú.',
+            "maximal_profile": 'Cột "Ghi chu" là ghi chú.',
+            "sqlite_type": "TEXT",
+            "data_format": "STRING",
+        },
+    }
+    raw_profile: dict[str, Any] = {
+        "tables": {
+            "ban_hang": {
+                "row_count": 2,
+                "sample_rows": [
+                    {
+                        "Nội dung": "Coca | 330ml",
+                        "Thanh tien": 228000,
+                        "Ghi chu": "ẩn không render",
+                    },
+                    {
+                        "Nội dung": None,
+                        "Thanh tien": 10000,
+                        "Ghi chu": "dòng 2",
+                    },
+                ],
+                "columns": {},
+            }
+        }
+    }
+
+    # Subset to 2 columns -> Ghi chu must NOT appear in rendered sample rows
+    max_ddl = format_schema_ddl(
+        {"ban_hang.Nội dung", "ban_hang.Thanh tien"},
+        profile_type="maximal_profile",
+        processed_metadata=metadata,
+        raw_profile=raw_profile,
+        include_relationships=False,
+    )
+    _assert_valid_sqlite_ddl(max_ddl, expected_table_count=1)
+    assert '-- Sample rows ("ban_hang"):' in max_ddl
+    assert "-- | Nội dung | Thanh tien |" in max_ddl
+    assert "-- | Coca / 330ml | 228000 |" in max_ddl
+    assert "-- | NULL | 10000 |" in max_ddl
+    assert "ẩn không render" not in max_ddl
+
+    # Minimal profile omits sample rows to stay compact
+    min_ddl = format_schema_ddl(
+        {"ban_hang.Nội dung", "ban_hang.Thanh tien"},
+        profile_type="minimal_profile",
+        processed_metadata=metadata,
+        raw_profile=raw_profile,
+        include_relationships=False,
+    )
+    _assert_valid_sqlite_ddl(min_ddl, expected_table_count=1)
+    assert "-- Sample rows" not in min_ddl
+
+
+

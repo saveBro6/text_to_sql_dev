@@ -16,6 +16,8 @@ from zaic_2026_datamate.constants import (
     DEFAULT_MAXIMAL_DDL_MAX_CHARS,
     DEFAULT_MINIMAL_DDL_MAX_CHARS,
     DEFAULT_MINIMAL_DDL_TOP_VALUES,
+    DEFAULT_SAMPLE_ROW_MAX_CELL_CHARS,
+    DEFAULT_TABLE_SAMPLE_ROWS,
 )
 from zaic_2026_datamate.ingestion.sql_utils import quote_ident
 from zaic_2026_datamate.schema_linking.column_signals import (
@@ -574,6 +576,55 @@ def _collect_relationships(
     return lines
 
 
+def _format_table_sample_rows(
+    tbl: str,
+    rendered_cols: list[str],
+    raw_tables: dict[str, Any],
+    max_rows: int,
+    max_cell_chars: int = DEFAULT_SAMPLE_ROW_MAX_CELL_CHARS,
+) -> list[str]:
+    """Render diverse sample rows for a table as valid single-line SQL comments.
+
+    Projects every stored row strictly onto ``rendered_cols`` so subsetted DDLs stay
+    compact and aligned with the rendered ``CREATE TABLE`` columns.
+    """
+    if max_rows <= 0 or not rendered_cols:
+        return []
+    tbl_info = raw_tables.get(tbl)
+    if not isinstance(tbl_info, dict):
+        return []
+    raw_rows = tbl_info.get("sample_rows")
+    if not isinstance(raw_rows, list) or not raw_rows:
+        return []
+
+    formatted_data_lines: list[str] = []
+    for row in raw_rows[:max_rows]:
+        if not isinstance(row, dict):
+            continue
+        cells: list[str] = []
+        for col in rendered_cols:
+            val = row.get(col)
+            if val is None:
+                cells.append("NULL")
+            else:
+                cell = sanitize_sql_comment(val, max_len=max_cell_chars).replace("|", "/")
+                cells.append(cell if cell else "''")
+        formatted_data_lines.append(f"-- | {' | '.join(cells)} |")
+
+    if not formatted_data_lines:
+        return []
+
+    header_cols = [
+        sanitize_sql_comment(col).replace("|", "/")
+        for col in rendered_cols
+    ]
+    return [
+        f"-- Sample rows ({quote_ident(tbl)}):",
+        f"-- | {' | '.join(header_cols)} |",
+        *formatted_data_lines,
+    ]
+
+
 def format_schema_ddl(
     schema_cols: set[str] | list[str],
     profile_type: str,
@@ -584,6 +635,8 @@ def format_schema_ddl(
     max_samples: int = DEFAULT_DDL_MAX_SAMPLES,
     max_sample_chars: int = DEFAULT_DDL_MAX_SAMPLE_CHARS,
     minimal_top_values: int = DEFAULT_MINIMAL_DDL_TOP_VALUES,
+    include_sample_rows: bool = True,
+    max_sample_rows: int = DEFAULT_TABLE_SAMPLE_ROWS,
 ) -> str:
     """Format selected schema columns into valid SQLite CREATE TABLE DDL with inline comments.
 
@@ -731,6 +784,14 @@ def format_schema_ddl(
                 lines.append(values_line)
 
         lines.append(");")
+        if is_maximal and include_sample_rows:
+            sample_row_lines = _format_table_sample_rows(
+                tbl=tbl,
+                rendered_cols=cols,
+                raw_tables=raw_tables,
+                max_rows=max_sample_rows,
+            )
+            lines.extend(sample_row_lines)
         table_blocks.append("\n".join(lines))
 
     output = "\n\n".join(table_blocks)

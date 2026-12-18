@@ -28,6 +28,7 @@ from zaic_2026_datamate.constants import (
     SCHEMA_LINKING_RETRY_GUIDANCE_TEMPLATE,
     SCHEMA_LINKING_RETRY_VALUE_MISMATCH_TEMPLATE,
 )
+from zaic_2026_datamate.ingestion.sql_utils import quote_ident
 from zaic_2026_datamate.profiling.profile_manager import (
     ProfilingResult,
     _write_json_atomic,
@@ -1029,6 +1030,39 @@ class TaskAlignedSchemaLinker:
                 raw_profile=resolved_raw_profile,
                 processed_metadata=resolved_metadata,
             )
+            if q_fast_path:
+                col_dict = extract_column_dict(resolved_metadata)
+                raw_tables = (
+                    resolved_raw_profile.get("tables", {})
+                    if isinstance(resolved_raw_profile, dict)
+                    and isinstance(resolved_raw_profile.get("tables"), dict)
+                    else {}
+                )
+                active_full_cols: set[str] = set()
+                for col_key in self.context_builder.get_all_tables_and_columns(
+                    resolved_metadata,
+                    raw_profile=resolved_raw_profile,
+                ):
+                    if "." not in col_key:
+                        continue
+                    meta = col_dict.get(col_key, {})
+                    tbl_k, col_k = col_key.split(".", 1)
+                    raw_tbl = raw_tables.get(tbl_k)
+                    raw_tbl_cols = (
+                        raw_tbl.get("columns")
+                        if isinstance(raw_tbl, dict) and isinstance(raw_tbl.get("columns"), dict)
+                        else {}
+                    )
+                    raw_c = raw_tbl_cols.get(col_k, {})
+                    fmt = str(
+                        (meta.get("data_format") if isinstance(meta, dict) else "")
+                        or (raw_c.get("data_format") if isinstance(raw_c, dict) else "")
+                        or ""
+                    ).strip().upper()
+                    if fmt == "EMPTY":
+                        continue
+                    active_full_cols.add(f"{quote_ident(tbl_k)}.{quote_ident(col_k)}")
+                raw_final_schema = set(raw_final_schema) | active_full_cols
             quoted_schema, canonical_schema = (
                 SchemaPostProcessor.post_process_linked_schema(
                     raw_fields=raw_final_schema,

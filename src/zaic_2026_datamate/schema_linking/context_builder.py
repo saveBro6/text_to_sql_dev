@@ -33,6 +33,7 @@ from zaic_2026_datamate.constants import (
     SCHEMA_LINKING_SYSTEM_PROMPT,
     VALID_SCHEMA_LINKING_CASES,
 )
+from zaic_2026_datamate.profiling.profile_summarizer import format_full_readme
 from zaic_2026_datamate.profiling.value_indexer import normalize_text
 from zaic_2026_datamate.schema_linking.ddl_formatter import (
     extract_column_dict,
@@ -844,7 +845,10 @@ class SchemaContextBuilder:
             processed_metadata,
             raw_profile=raw_profile,
         )
-        readme_notes = extract_readme_business_notes(business_readme)
+        readme_notes = format_full_readme(
+            business_readme,
+            max_chars=DEFAULT_LINKING_README_MAX_CHARS,
+        )
         full_rulebook = (rulebook_text or "").strip()
 
         fast_path_on = (

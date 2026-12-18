@@ -23,6 +23,7 @@ from zaic_2026_datamate.constants import (
     DEFAULT_EMBED_GPU_UTIL,
     DEFAULT_EMBED_MODEL_PATH,
     DEFAULT_PROFILE_CACHE_DIR,
+    DEFAULT_SUMMARY_MODEL,
     DEFAULT_VALUE_LOOKUP_THRESHOLD,
     PROFILE_CACHE_FORMAT_VERSION,
 )
@@ -196,6 +197,7 @@ def _build_split_calendar_indexes(
     vector_model_path: str,
     embedder: Any | None = None,
     embed_gpu_memory_utilization: float | None = DEFAULT_EMBED_GPU_UTIL,
+    summary_model: str | None = None,
 ) -> CalendarArtifacts:
     """Run Phase 2 (value + vector indexing and manifest commit) for split-level calendar.csv."""
     value_path = cache_dir / "calendar_value_index.sqlite"
@@ -221,6 +223,7 @@ def _build_split_calendar_indexes(
     manifest = {
         "format_version": PROFILE_CACHE_FORMAT_VERSION,
         "calendar_path": str(cal_path),
+        "summary_model": summary_model or DEFAULT_SUMMARY_MODEL,
         "vector_model_path": vector_model_path,
         "column_count": len(metadata),
         "value_count": value_indexer.indexed_count,
@@ -325,6 +328,7 @@ def profile_split_calendar(
         vector_model_path=vector_model_path,
         embedder=embedder,
         embed_gpu_memory_utilization=embed_gpu_memory_utilization,
+        summary_model=getattr(llm_engine, "model_name", None),
     )
 
 
@@ -623,6 +627,7 @@ class ProfilingOrchestrator:
         processed_metadata: dict[str, ProcessedColumnMetadata],
         raw_profile: DatabaseProfile | None = None,
         db_path: Path | None = None,
+        summary_model: str | None = None,
     ) -> ProfilingResult:
         """Execute Phase 2: build HybridValueIndexer + SemanticVectorIndexer and commit manifest."""
         resolved_db = db_path or self._resolve_existing_db_path()
@@ -679,10 +684,16 @@ class ProfilingOrchestrator:
         if self.embedder is None and vector_indexer._embedder is not None:
             self.embedder = vector_indexer._embedder
 
+        resolved_summary_model = (
+            summary_model
+            or getattr(self.llm_engine, "model_name", None)
+            or DEFAULT_SUMMARY_MODEL
+        )
         manifest = {
             "format_version": PROFILE_CACHE_FORMAT_VERSION,
             "business_id": self.business_dir.name,
             "db_path": str(resolved_db) if resolved_db is not None else None,
+            "summary_model": resolved_summary_model,
             "vector_model_path": self.vector_model_path,
             "column_count": len(processed_metadata),
             "value_count": value_indexer.indexed_count,
@@ -763,6 +774,7 @@ def profile_split(
     db_dir: str | Path | None = None,
     local: bool = False,
     model: str | None = None,
+    linear_backend: str | None = None,
     vector_model_path: str = DEFAULT_EMBED_MODEL_PATH,
     embed_gpu_memory_utilization: float | None = DEFAULT_EMBED_GPU_UTIL,
     force_rebuild: bool = False,
@@ -851,6 +863,7 @@ def profile_split(
 
     cal_raw_profile: DatabaseProfile | None = None
     cal_metadata: dict[str, ProcessedColumnMetadata] | None = None
+    summary_model_used: str | None = model
     phase1_biz_data: dict[
         str, tuple[Path, DatabaseProfile, dict[str, ProcessedColumnMetadata], float]
     ] = {}
@@ -860,8 +873,18 @@ def profile_split(
         owned_engine: Any | None = None
         active_engine = llm_engine
         if active_engine is None:
-            owned_engine = create_engine(local=local, mode="summarize", model=model)
+            owned_engine = create_engine(
+                local=local,
+                mode="summarize",
+                model=model,
+                linear_backend=linear_backend,
+            )
             active_engine = owned_engine
+        summary_model_used = (
+            getattr(active_engine, "model_name", None)
+            or model
+            or DEFAULT_SUMMARY_MODEL
+        )
 
         try:
             if has_calendar and cal_path is not None:
@@ -935,6 +958,7 @@ def profile_split(
                     vector_model_path=vector_model_path,
                     embedder=active_embedder,
                     embed_gpu_memory_utilization=embed_gpu_memory_utilization,
+                    summary_model=summary_model_used,
                 )
             else:
                 calendar_artifacts = profile_split_calendar(
@@ -983,6 +1007,7 @@ def profile_split(
                         processed_metadata=b_meta,
                         raw_profile=b_raw,
                         db_path=b_db,
+                        summary_model=summary_model_used,
                     )
                 else:
                     elapsed_p1 = 0.0

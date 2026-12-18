@@ -177,7 +177,7 @@ def _create_synthetic_split(root: Path, biz_names: list[str] | None = None) -> d
 
 
 def test_no_mock_classes_or_removed_flags_in_production_modules() -> None:
-    """Verify production modules stay mock-free, __all__ is sorted, and CLI has exact 8 flags."""
+    """Verify production modules stay mock-free, __all__ is sorted, and CLI has exact 9 flags."""
     assert not hasattr(pm_mod, "MockLLMEngine")
     assert not hasattr(pm_mod, "MockEmbedder")
     assert not hasattr(cli_mod, "MockLLMEngine")
@@ -198,6 +198,7 @@ def test_no_mock_classes_or_removed_flags_in_production_modules() -> None:
         "db_dir",
         "local",
         "model",
+        "linear_backend",
         "vector_model_path",
         "force_rebuild",
     }
@@ -870,4 +871,65 @@ def test_profile_split_two_phase_ordering_and_llm_release(
     )
     assert "release_llm" not in events
     assert hasattr(ext_engine, "llm")
+
+
+def test_profile_split_forwards_linear_backend_and_uses_cache_v3(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify profile_split forwards linear_backend, records summary_model, and invalidates v2 caches."""
+    import zaic_2026_datamate.profiling.profile_manager as pm_mod
+    from zaic_2026_datamate.constants import (
+        DEFAULT_SUMMARY_MODEL,
+        PROFILE_CACHE_FORMAT_VERSION,
+    )
+
+    assert PROFILE_CACHE_FORMAT_VERSION == 3
+
+    env = _create_synthetic_split(tmp_path, biz_names=["shop_001"])
+    out_dir = tmp_path / "cache_lb"
+    captured: list[dict[str, Any]] = []
+
+    def _spy_create_engine(**kwargs: Any) -> _StubSummarizeEngine:
+        captured.append(dict(kwargs))
+        eng = _StubSummarizeEngine()
+        eng.model_name = kwargs.get("model") or DEFAULT_SUMMARY_MODEL  # type: ignore[attr-defined]
+        return eng
+
+    monkeypatch.setattr(pm_mod, "create_engine", _spy_create_engine)
+    monkeypatch.setattr(pm_mod, "_release_llm_engine", lambda eng: None)
+
+    summary = profile_split(
+        split=env["split_dir"],
+        biz_id="shop_001",
+        output_dir=out_dir,
+        linear_backend="flashinfer",
+        embedder=_StubEmbedder(),
+    )
+
+    assert summary["rebuilt"] == 1
+    assert len(captured) == 1
+    assert captured[0]["mode"] == "summarize"
+    assert captured[0]["linear_backend"] == "flashinfer"
+
+    manifest_path = out_dir / "cache_shop_001" / "cache_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["format_version"] == 3
+    assert manifest["summary_model"] == DEFAULT_SUMMARY_MODEL
+
+    # Downgrade manifest to stale v2 -> next run must invalidate and rebuild automatically
+    manifest["format_version"] = 2
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    summary_rebuilt = profile_split(
+        split=env["split_dir"],
+        biz_id="shop_001",
+        output_dir=out_dir,
+        embedder=_StubEmbedder(),
+    )
+    assert summary_rebuilt["rebuilt"] == 1
+    assert summary_rebuilt["cache_hits"] == 0
+    refreshed_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert refreshed_manifest["format_version"] == 3
+
 

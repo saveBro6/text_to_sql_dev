@@ -65,6 +65,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--linear-backend",
+        type=str,
+        default=None,
+        help=(
+            "Optional vLLM linear attention backend override for hybrid models "
+            "(e.g., Qwen3.5 on older GPUs)."
+        ),
+    )
+    parser.add_argument(
         "--vector-model-path",
         type=str,
         default=DEFAULT_EMBED_MODEL_PATH,
@@ -91,6 +100,7 @@ def main(argv: list[str] | None = None) -> None:
             db_dir=args.db_dir,
             local=args.local,
             model=args.model,
+            linear_backend=args.linear_backend,
             vector_model_path=args.vector_model_path,
             force_rebuild=args.force_rebuild,
         )
