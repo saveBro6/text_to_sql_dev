@@ -250,7 +250,8 @@ DEFAULT_CALENDAR_README: str = (
     "- lunar_month: tháng Âm lịch\n"
     "- lunar_year: năm Âm lịch\n"
     "- lunar_leap: cờ đánh dấu tháng nhuận Âm lịch (1 là tháng nhuận, 0 là tháng thường)\n"
-    "- holiday: tên ngày lễ, Tết tại Việt Nam"
+    "- holiday: tên chính ngày lễ, Tết tại Việt Nam (chỉ đánh dấu đúng ngày lễ chính; "
+    "nếu Rulebook định nghĩa một khoảng ngày theo lịch Âm thì phải tra qua lunar_day, lunar_month, lunar_year)"
 )
 
 MINIMAL_PROFILE_SYSTEM_PROMPT: str = """Bạn là chuyên gia phân tích dữ liệu cho các cơ sở dữ liệu doanh nghiệp vừa và nhỏ (SMB) tại Việt Nam.
@@ -345,11 +346,15 @@ DEFAULT_LINKING_VALUE_THRESHOLD: float = 0.85
 DEFAULT_LINKING_QUOTED_THRESHOLD: float = 0.55
 DEFAULT_LINKING_UNQUOTED_MIN_VALUE_LEN: int = 4
 DEFAULT_LINKING_UNQUOTED_MIN_LEN_RATIO: float = 0.65
+DEFAULT_LINKING_UNIGRAM_MIN_VALUE_LEN: int = 3
+DEFAULT_LINKING_UNIGRAM_MAX_DISTINCT: int = 25
+DEFAULT_FOCUSED_SMALL_TABLE_MAX_COLS: int = 10
 DEFAULT_LINKING_MAX_GROUNDED_LITERALS: int = 10
 DEFAULT_LINKING_LITERAL_MISMATCH_THRESHOLD: float = 0.55
 DEFAULT_LINKING_VALUE_MISMATCH_THRESHOLD: float = 0.70
 DEFAULT_LINKING_MAX_RETRIES: int = 1
 DEFAULT_LINKING_MAX_TOKENS: int = 384
+DEFAULT_LINKING_REPETITION_PENALTY: float = 1.05
 DEFAULT_SMALL_DB_MAX_COLS: int = 25
 DEFAULT_MINIMAL_DDL_MAX_CHARS: int = 280
 DEFAULT_MINIMAL_DDL_TOP_VALUES: int = 5
@@ -385,7 +390,11 @@ SCHEMA_LINKING_SYSTEM_PROMPT: str = (
     '2. Luôn bọc tên bảng và tên cột trong dấu ngoặc kép (ví dụ: "TenBang"."TenCot").\n'
     "3. Dùng bí danh bảng ngắn gọn (ví dụ: AS T1, AS T2) và ghi rõ bí danh trước tên cột khi JOIN.\n"
     "4. Chỉ dùng giá trị chuẩn từ mẫu dữ liệu hoặc mục Giá trị khớp trong CSDL khi câu hỏi thực sự lọc theo thực thể đó "
-    "(đây là gợi ý chuẩn hóa chính tả, không bắt buộc lọc theo mọi giá trị liệt kê)."
+    "(đây là gợi ý chuẩn hóa chính tả, không bắt buộc lọc theo mọi giá trị liệt kê).\n"
+    "5. Giữ truy vấn ngắn gọn, không lồng hàm quá sâu (như chuỗi REPLACE(...) liên tiếp).\n"
+    "6. Khi câu hỏi liên quan ngày lễ, thứ trong tuần hoặc lịch Âm và lược đồ có bảng lịch tra cứu, "
+    "luôn JOIN/tra cứu từ bảng lịch theo đúng định nghĩa của Rulebook (dùng cột holiday cho chính ngày lễ "
+    "hoặc các cột lịch Âm cho khoảng ngày Âm lịch), tuyệt đối không tự suy đoán ngày Dương lịch thủ công."
 )
 
 SCHEMA_LINKING_RETRY_COLUMN_MISMATCH_TEMPLATE: str = (
@@ -422,14 +431,15 @@ Hướng dẫn suy luận từng bước bên trong <think>...</think> (ngắn g
      - Với bảng ghi nhận độc lập không có cột định danh giao dịch: KHÔNG dùng SELECT DISTINCT *.
    - An toàn truy vấn & ngày giờ:
      - Lọc ngày theo chuẩn ISO 'YYYY-MM-DD'. Nếu cột có giờ phút giây, dùng khoảng nửa mở (>= 'YYYY-MM-DD' AND < '<ngày_kế_tiếp>') hoặc DATE(...).
+     - Khi câu hỏi liên quan ngày lễ, thứ trong tuần hoặc lịch Âm và lược đồ có bảng lịch tra cứu, luôn tra cứu từ bảng lịch theo đúng định nghĩa của Rulebook (dùng cột holiday cho chính ngày lễ hoặc các cột ngày/tháng/năm Âm lịch cho khoảng ngày Âm lịch); tuyệt đối không tự suy đoán ngày Dương lịch thủ công.
      - Luôn bọc mẫu số bằng NULLIF(<mẫu_số>, 0).
      - Giữ SQL đơn giản, đúng độ mịn; nếu dùng CTE, mọi cột dùng ở truy vấn ngoài bắt buộc phải được SELECT rõ từ CTE trước.
      - Không lồng hàm quá sâu (ví dụ chuỗi REPLACE(...) dài để bỏ dấu/chuẩn hóa ký tự); hãy lọc trực tiếp theo giá trị chuẩn có trong DDL, mục Giá trị khớp trong CSDL và các dòng mẫu.
 5. Chốt TYPE & hình dạng SQL (khớp với bảng type trong Rulebook):
   - Giá trị đơn (number, percent, string, date, boolean): trả về đúng 1 dòng 1 cột.
-  - string: dùng khi câu hỏi hướng tới đúng 1 thực thể/nhãn duy nhất (bao gồm câu hỏi chọn 1 đối tượng đứng đầu theo xếp hạng/cực trị), trừ khi Rulebook quy định trả tất cả các mục đồng hạng.
+  - date: khi câu hỏi hỏi ngày ('YYYY-MM-DD') hoặc tháng ('YYYY-MM') — kể cả câu hỏi chọn 1 ngày/tháng đứng đầu theo xếp hạng hoặc cực trị (ví dụ: ngày nào bán đắt nhất, tháng nào doanh thu cao nhất) — BẮT BUỘC khai báo TYPE: date (KHÔNG dùng TYPE: string).
+  - string: dùng khi câu hỏi hướng tới đúng 1 thực thể/nhãn duy nhất KHÔNG phải ngày/tháng (bao gồm câu hỏi chọn 1 đối tượng đứng đầu theo xếp hạng/cực trị), trừ khi Rulebook quy định trả tất cả các mục đồng hạng.
   - list: dùng khi câu hỏi hướng tới một tập hợp đối tượng (lọc các đối tượng thỏa điều kiện với số lượng không cố định, lấy từ 2 đối tượng trở lên, hoặc trả các mục đồng hạng theo Rulebook) — kể cả khi dữ liệu thực tế chỉ có 1 dòng khớp. Chỉ SELECT duy nhất 1 cột đối tượng; nếu cần sắp xếp thì đặt tiêu chí vào ORDER BY và không đưa cột phụ vào SELECT.
-  - date: khi câu hỏi hỏi ngày ('YYYY-MM-DD') hoặc tháng ('YYYY-MM'), BẮT BUỘC khai báo TYPE: date (KHÔNG dùng TYPE: string).
   - percent: SQL trả số phần trăm (nhân * 100.0, ví dụ 12.4 cho 12,4%).
   - boolean: SQL trả 1 (true) hoặc 0 (false).
 
@@ -466,6 +476,7 @@ __all__ = [
     "DEFAULT_EMBED_MODEL_PATH",
     "DEFAULT_EMBED_TOP_K",
     "DEFAULT_EXACT_JOIN_MAX_DISTINCT",
+    "DEFAULT_FOCUSED_SMALL_TABLE_MAX_COLS",
     "DEFAULT_JOIN_CONTAINMENT_THRESHOLD",
     "DEFAULT_JOIN_MIN_OVERLAP",
     "DEFAULT_LINKING_LITERAL_MISMATCH_THRESHOLD",
@@ -474,8 +485,11 @@ __all__ = [
     "DEFAULT_LINKING_MAX_TOKENS",
     "DEFAULT_LINKING_QUOTED_THRESHOLD",
     "DEFAULT_LINKING_README_MAX_CHARS",
+    "DEFAULT_LINKING_REPETITION_PENALTY",
     "DEFAULT_LINKING_TOP_K_VALUE",
     "DEFAULT_LINKING_TOP_K_VECTOR",
+    "DEFAULT_LINKING_UNIGRAM_MAX_DISTINCT",
+    "DEFAULT_LINKING_UNIGRAM_MIN_VALUE_LEN",
     "DEFAULT_LINKING_UNQUOTED_MIN_LEN_RATIO",
     "DEFAULT_LINKING_UNQUOTED_MIN_VALUE_LEN",
     "DEFAULT_LINKING_VALUE_MISMATCH_THRESHOLD",

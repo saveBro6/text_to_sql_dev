@@ -20,11 +20,14 @@ from typing import Any
 
 from zaic_2026_datamate.constants import (
     DATA_INSTRUCTION_SEPARATION_DIRECTIVE,
+    DEFAULT_FOCUSED_SMALL_TABLE_MAX_COLS,
     DEFAULT_LINKING_MAX_GROUNDED_LITERALS,
     DEFAULT_LINKING_QUOTED_THRESHOLD,
     DEFAULT_LINKING_README_MAX_CHARS,
     DEFAULT_LINKING_TOP_K_VALUE,
     DEFAULT_LINKING_TOP_K_VECTOR,
+    DEFAULT_LINKING_UNIGRAM_MAX_DISTINCT,
+    DEFAULT_LINKING_UNIGRAM_MIN_VALUE_LEN,
     DEFAULT_LINKING_UNQUOTED_MIN_LEN_RATIO,
     DEFAULT_LINKING_UNQUOTED_MIN_VALUE_LEN,
     DEFAULT_LINKING_VALUE_THRESHOLD,
@@ -32,6 +35,8 @@ from zaic_2026_datamate.constants import (
     DEFAULT_SMALL_DB_MAX_COLS,
     SCHEMA_LINKING_SYSTEM_PROMPT,
     VALID_SCHEMA_LINKING_CASES,
+    VALUE_INDEX_SKIP_FORMATS,
+    VALUE_INDEX_SKIP_SQLITE_TYPES,
 )
 from zaic_2026_datamate.profiling.profile_summarizer import format_full_readme
 from zaic_2026_datamate.profiling.value_indexer import normalize_text
@@ -71,6 +76,43 @@ _SCHEMA_LISTING_HEADING_ROOTS: frozenset[str] = frozenset({
     "cot",
     "bang",
 })
+_UNIGRAM_SKIP_BIGRAMS: frozenset[tuple[str, str]] = frozenset({
+    ("bao", "nhieu"),
+    ("bao", "nhiu"),
+    ("phan", "tram"),
+    ("trung", "binh"),
+})
+_UNACCENTED_UNIGRAM_FUNCTION_WORDS: frozenset[str] = frozenset({
+    "bao",
+    "binh",
+    "cai",
+    "cay",
+    "cho",
+    "con",
+    "cua",
+    "den",
+    "het",
+    "lon",
+    "may",
+    "nam",
+    "nao",
+    "ngay",
+    "nhat",
+    "nhieu",
+    "phan",
+    "qua",
+    "thang",
+    "trong",
+    "tuan",
+    "voi",
+})
+_VN_UY_TONE_CANONICAL: tuple[tuple[str, str], ...] = (
+    ("ủy", "uỷ"),
+    ("úy", "uý"),
+    ("ùy", "uỳ"),
+    ("ũy", "uỹ"),
+    ("ụy", "uỵ"),
+)
 
 
 @dataclass
@@ -207,6 +249,131 @@ def _truncate_text(text: str, max_chars: int) -> str:
 def _has_alphabetic_chars(text: str) -> bool:
     """Return True if text contains at least one alphabetic character."""
     return any(ch.isalpha() for ch in text)
+
+
+def _has_vietnamese_diacritics(text: str) -> bool:
+    """Return True if text contains any combining diacritic mark or Vietnamese đ/Đ."""
+    if "đ" in text or "Đ" in text:
+        return True
+    decomposed = unicodedata.normalize("NFD", text)
+    return any(unicodedata.category(ch) == "Mn" for ch in decomposed)
+
+
+def _canonicalize_nfc_token(text: str) -> str:
+    """Normalize a token to casefolded NFC with unified Vietnamese uy-tone placement."""
+    cleaned = unicodedata.normalize("NFC", text).strip().casefold()
+    for src, dst in _VN_UY_TONE_CANONICAL:
+        if src in cleaned:
+            cleaned = cleaned.replace(src, dst)
+    return cleaned
+
+
+def _get_low_cardinality_columns(
+    processed_metadata: dict[str, Any] | None,
+    raw_profile: dict[str, Any] | None,
+    suppressed: set[str],
+    max_distinct: int,
+) -> set[str]:
+    """Return active non-suppressed text columns with distinct_count in [1, max_distinct]."""
+    if max_distinct <= 0 or (not processed_metadata and not raw_profile):
+        return set()
+
+    col_dict = extract_column_dict(processed_metadata) if processed_metadata else {}
+    raw_tables = (
+        raw_profile.get("tables")
+        if isinstance(raw_profile, dict) and isinstance(raw_profile.get("tables"), dict)
+        else {}
+    )
+
+    candidate_keys: set[str] = {k for k in col_dict if "." in k}
+    for tbl_name, tbl_info in raw_tables.items():
+        if not isinstance(tbl_info, dict) or not isinstance(tbl_info.get("columns"), dict):
+            continue
+        for col_name in tbl_info["columns"]:
+            candidate_keys.add(f"{tbl_name}.{col_name}")
+
+    low_card: set[str] = set()
+    for col_key in candidate_keys:
+        tbl_name, col_name = col_key.split(".", 1)
+        if tbl_name in suppressed:
+            continue
+        meta = col_dict.get(col_key) if isinstance(col_dict.get(col_key), dict) else {}
+        raw_tbl = raw_tables.get(tbl_name)
+        raw_cols = raw_tbl.get("columns") if isinstance(raw_tbl, dict) else None
+        raw_meta = raw_cols.get(col_name) if isinstance(raw_cols, dict) else {}
+        if not isinstance(raw_meta, dict):
+            raw_meta = {}
+
+        fmt = str(meta.get("data_format") or raw_meta.get("data_format") or "").strip().upper()
+        if fmt in VALUE_INDEX_SKIP_FORMATS:
+            continue
+        sqlite_type = str(
+            meta.get("sqlite_type") or raw_meta.get("sqlite_type") or ""
+        ).strip().upper()
+        if sqlite_type in VALUE_INDEX_SKIP_SQLITE_TYPES:
+            continue
+        if bool(meta.get("is_json", False)) or bool(raw_meta.get("is_json", False)):
+            continue
+
+        distinct_val = meta.get("distinct_count")
+        if distinct_val is None:
+            distinct_val = raw_meta.get("distinct_count")
+        if isinstance(distinct_val, (int, float)) and 1 <= int(distinct_val) <= max_distinct:
+            low_card.add(col_key)
+
+    return low_card
+
+
+def _expand_focused_small_tables(
+    focused_cols: set[str],
+    processed_metadata: dict[str, Any] | None,
+    raw_profile: dict[str, Any] | None,
+    suppressed: set[str],
+    max_cols: int,
+) -> set[str]:
+    """Expand focused_cols with all active non-EMPTY columns of small referenced tables."""
+    if not focused_cols or max_cols <= 0 or (not processed_metadata and not raw_profile):
+        return focused_cols
+
+    referenced_tables = {c.split(".", 1)[0] for c in focused_cols if "." in c}
+    if not referenced_tables:
+        return focused_cols
+
+    col_dict = extract_column_dict(processed_metadata) if processed_metadata else {}
+    raw_tables = (
+        raw_profile.get("tables")
+        if isinstance(raw_profile, dict) and isinstance(raw_profile.get("tables"), dict)
+        else {}
+    )
+
+    by_table: dict[str, set[str]] = {}
+    all_keys: set[str] = {k for k in col_dict if "." in k}
+    for tbl_name, tbl_info in raw_tables.items():
+        if not isinstance(tbl_info, dict) or not isinstance(tbl_info.get("columns"), dict):
+            continue
+        for col_name in tbl_info["columns"]:
+            all_keys.add(f"{tbl_name}.{col_name}")
+
+    for col_key in all_keys:
+        tbl_name, col_name = col_key.split(".", 1)
+        if tbl_name not in referenced_tables or tbl_name in suppressed:
+            continue
+        meta = col_dict.get(col_key) if isinstance(col_dict.get(col_key), dict) else {}
+        raw_tbl = raw_tables.get(tbl_name)
+        raw_cols = raw_tbl.get("columns") if isinstance(raw_tbl, dict) else None
+        raw_meta = raw_cols.get(col_name) if isinstance(raw_cols, dict) else {}
+        if not isinstance(raw_meta, dict):
+            raw_meta = {}
+        fmt = str(meta.get("data_format") or raw_meta.get("data_format") or "").strip().upper()
+        if fmt == "EMPTY":
+            continue
+        by_table.setdefault(tbl_name, set()).add(col_key)
+
+    expanded = set(focused_cols)
+    for tbl_cols in by_table.values():
+        if 0 < len(tbl_cols) <= max_cols:
+            expanded.update(tbl_cols)
+    return expanded
 
 
 def _split_markdown_sections(
@@ -476,6 +643,9 @@ class SchemaContextBuilder:
         quoted_threshold: float = DEFAULT_LINKING_QUOTED_THRESHOLD,
         unquoted_min_value_len: int = DEFAULT_LINKING_UNQUOTED_MIN_VALUE_LEN,
         unquoted_min_len_ratio: float = DEFAULT_LINKING_UNQUOTED_MIN_LEN_RATIO,
+        unigram_min_value_len: int = DEFAULT_LINKING_UNIGRAM_MIN_VALUE_LEN,
+        unigram_max_distinct: int = DEFAULT_LINKING_UNIGRAM_MAX_DISTINCT,
+        focused_small_table_max_cols: int = DEFAULT_FOCUSED_SMALL_TABLE_MAX_COLS,
         small_db_max_cols: int = DEFAULT_SMALL_DB_MAX_COLS,
         enable_small_db_fast_path: bool = True,
         prefer_unified_views: bool = True,
@@ -487,6 +657,9 @@ class SchemaContextBuilder:
         self.quoted_threshold = float(quoted_threshold)
         self.unquoted_min_value_len = int(unquoted_min_value_len)
         self.unquoted_min_len_ratio = float(unquoted_min_len_ratio)
+        self.unigram_min_value_len = int(unigram_min_value_len)
+        self.unigram_max_distinct = int(unigram_max_distinct)
+        self.focused_small_table_max_cols = int(focused_small_table_max_cols)
         self.small_db_max_cols = int(small_db_max_cols)
         self.enable_small_db_fast_path = bool(enable_small_db_fast_path)
         self.prefer_unified_views = bool(prefer_unified_views)
@@ -663,6 +836,80 @@ class SchemaContextBuilder:
                 if (start_idx, end_idx) not in accepted_spans:
                     accepted_spans.append((start_idx, end_idx))
                 _record_match(ngram, active_cols, raw_val, score)
+
+            # 2c. Guarded exact unigram lookup on low-cardinality categorical/enum columns
+            low_card_cols = _get_low_cardinality_columns(
+                processed_metadata=processed_metadata,
+                raw_profile=raw_profile,
+                suppressed=suppressed,
+                max_distinct=self.unigram_max_distinct,
+            )
+            if low_card_cols and words:
+                word_norms = [normalize_text(w) for w in words]
+                skipped_indices: set[int] = set()
+                for i in range(len(word_norms) - 1):
+                    if (word_norms[i], word_norms[i + 1]) in _UNIGRAM_SKIP_BIGRAMS:
+                        skipped_indices.add(i)
+                        skipped_indices.add(i + 1)
+                question_has_diacritics = _has_vietnamese_diacritics(question)
+
+                for idx, (word, w_norm) in enumerate(zip(words, word_norms, strict=True)):
+                    if idx in skipped_indices:
+                        continue
+                    if word.casefold() in seen_quoted:
+                        continue
+                    if any(acc_s <= idx < acc_e for acc_s, acc_e in accepted_spans):
+                        continue
+
+                    has_alpha = _has_alphabetic_chars(word)
+                    if has_alpha:
+                        if len(w_norm) < self.unigram_min_value_len:
+                            continue
+                        if (
+                            not question_has_diacritics
+                            and w_norm in _UNACCENTED_UNIGRAM_FUNCTION_WORDS
+                        ):
+                            continue
+                    else:
+                        if len(word) < self.unigram_min_value_len:
+                            continue
+
+                    if word not in query_cache:
+                        query_cache[word] = _query_value_indexer(
+                            value_indexer, word, top_k=k_val
+                        )
+                    w_nfc = _canonicalize_nfc_token(word)
+                    for col_keys, raw_val, score in query_cache[word]:
+                        if score < 1.0:
+                            continue
+                        raw_clean = raw_val.strip()
+                        if not has_alpha:
+                            if word.casefold() != raw_clean.casefold():
+                                continue
+                        else:
+                            val_nfc = _canonicalize_nfc_token(raw_clean)
+                            if w_nfc != val_nfc and (
+                                question_has_diacritics
+                                or w_norm != normalize_text(raw_clean)
+                            ):
+                                continue
+
+                        active_cols = [
+                            c
+                            for c in col_keys
+                            if c in low_card_cols and c.split(".", 1)[0] not in suppressed
+                        ]
+                        if active_cols:
+                            _record_match(word, active_cols, raw_val, score)
+
+        # 2d. Expand small referenced tables (e.g., lookup/calendar tables) in focused_cols
+        focused_cols = _expand_focused_small_tables(
+            focused_cols=focused_cols,
+            processed_metadata=processed_metadata,
+            raw_profile=raw_profile,
+            suppressed=suppressed,
+            max_cols=self.focused_small_table_max_cols,
+        )
 
         # 3. Lightweight 1-hop join seed between tables already present in focused_cols
         if focused_cols and (processed_metadata or raw_profile):

@@ -410,3 +410,22 @@ def test_tier1_full_promotion_small_db_and_small_linked_tables_with_enriched_tie
     assert '"col_1" [INTEGER] — là chỉ số số học 1.' in t2_part
 
 
+def test_prompt_contracts_date_precedence_and_calendar_rules() -> None:
+    """Verify P0 date-before-string precedence, P1 calendar lookup rule, and P2 anti-nesting rule."""
+    from zaic_2026_datamate.constants import (
+        DEFAULT_CALENDAR_README,
+        SCHEMA_LINKING_SYSTEM_PROMPT,
+        SQL_GENERATION_SYSTEM_PROMPT,
+    )
+
+    date_pos = SQL_GENERATION_SYSTEM_PROMPT.index("- date:")
+    string_pos = SQL_GENERATION_SYSTEM_PROMPT.index("- string:")
+    assert date_pos < string_pos
+    assert "KHÔNG phải ngày/tháng" in SQL_GENERATION_SYSTEM_PROMPT
+    assert "tuyệt đối không tự suy đoán ngày Dương lịch thủ công" in SQL_GENERATION_SYSTEM_PROMPT
+    assert "tuyệt đối không tự suy đoán ngày Dương lịch thủ công" in SCHEMA_LINKING_SYSTEM_PROMPT
+    assert "không lồng hàm quá sâu" in SCHEMA_LINKING_SYSTEM_PROMPT
+    assert "lunar_day, lunar_month, lunar_year" in DEFAULT_CALENDAR_README
+
+
+

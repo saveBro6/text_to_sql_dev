@@ -22,6 +22,7 @@ from zaic_2026_datamate.constants import (
     DEFAULT_LINKING_LITERAL_MISMATCH_THRESHOLD,
     DEFAULT_LINKING_MAX_RETRIES,
     DEFAULT_LINKING_MAX_TOKENS,
+    DEFAULT_LINKING_REPETITION_PENALTY,
     DEFAULT_LINKING_VALUE_MISMATCH_THRESHOLD,
     DEFAULT_SEED,
     SCHEMA_LINKING_RETRY_COLUMN_MISMATCH_TEMPLATE,
@@ -174,6 +175,7 @@ class TaskAlignedSchemaLinker:
         max_retries: int = DEFAULT_LINKING_MAX_RETRIES,
         max_tokens: int = DEFAULT_LINKING_MAX_TOKENS,
         seed: int = DEFAULT_SEED,
+        repetition_penalty: float = DEFAULT_LINKING_REPETITION_PENALTY,
         literal_mismatch_threshold: float = DEFAULT_LINKING_LITERAL_MISMATCH_THRESHOLD,
         value_mismatch_threshold: float = DEFAULT_LINKING_VALUE_MISMATCH_THRESHOLD,
     ) -> None:
@@ -184,6 +186,7 @@ class TaskAlignedSchemaLinker:
         self.max_retries = int(max_retries)
         self.max_tokens = int(max_tokens)
         self.seed = int(seed)
+        self.repetition_penalty = float(repetition_penalty)
         self.literal_mismatch_threshold = float(literal_mismatch_threshold)
         self.value_mismatch_threshold = float(value_mismatch_threshold)
 
@@ -707,6 +710,7 @@ class TaskAlignedSchemaLinker:
                 messages_batch,
                 max_tokens=self.max_tokens,
                 temperature=0.0,
+                repetition_penalty=self.repetition_penalty,
                 seed=self.seed,
                 enable_thinking=False,
                 stop=_DEFAULT_STOP_TOKENS,
@@ -717,10 +721,20 @@ class TaskAlignedSchemaLinker:
                     messages_batch,
                     max_tokens=self.max_tokens,
                     temperature=0.0,
+                    seed=self.seed,
+                    enable_thinking=False,
                     stop=_DEFAULT_STOP_TOKENS,
                 )
             except TypeError:
-                outputs = self.llm_engine.generate(messages_batch)
+                try:
+                    outputs = self.llm_engine.generate(
+                        messages_batch,
+                        max_tokens=self.max_tokens,
+                        temperature=0.0,
+                        stop=_DEFAULT_STOP_TOKENS,
+                    )
+                except TypeError:
+                    outputs = self.llm_engine.generate(messages_batch)
 
         if isinstance(outputs, str):
             result_list = [outputs]
@@ -855,24 +869,35 @@ class TaskAlignedSchemaLinker:
         per_q_state_indices: list[list[int]] = []
         states: list[dict[str, Any]] = []
 
-        for q_idx, (_, q_text, as_of_date) in enumerate(normalized_questions):
-            variants = self.context_builder.build_variants(
-                question=q_text,
-                processed_metadata=resolved_metadata,
-                value_indexer=resolved_value_indexer,
-                vector_indexer=resolved_vector_indexer,
-                raw_profile=resolved_raw_profile,
-                as_of_date=as_of_date,
-                business_readme=business_readme,
-                rulebook_text=rulebook_text,
-                cases=cases,
-            )
+        for q_idx, (q_id, q_text, as_of_date) in enumerate(normalized_questions):
             q_indices: list[int] = []
+            try:
+                variants = self.context_builder.build_variants(
+                    question=q_text,
+                    processed_metadata=resolved_metadata,
+                    value_indexer=resolved_value_indexer,
+                    vector_indexer=resolved_vector_indexer,
+                    raw_profile=resolved_raw_profile,
+                    as_of_date=as_of_date,
+                    business_readme=business_readme,
+                    rulebook_text=rulebook_text,
+                    cases=cases,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed building schema linking variants for question %s (index=%d)",
+                    q_id,
+                    q_idx,
+                )
+                per_q_state_indices.append(q_indices)
+                continue
+
             for variant in variants:
                 st_idx = len(states)
                 q_indices.append(st_idx)
                 states.append({
                     "q_idx": q_idx,
+                    "question_id": q_id,
                     "question": q_text,
                     "as_of_date": as_of_date,
                     "variant": variant,
@@ -907,60 +932,71 @@ class TaskAlignedSchemaLinker:
             for st_idx in active_indices:
                 st = states[st_idx]
                 test_sql = st["final_sql"]
-                fields_q, lits_q = self.ast_parser.parse_fields_and_literals(
-                    test_sql,
-                    known_columns=all_columns,
-                )
-                st["fields_harvested"] = fields_q
-                st["literals_extracted"] = lits_q
-
-                new_cols, mismatches, warning_lines, sql_grounded = (
-                    self._detect_literal_mismatches(
-                        test_sql=test_sql,
-                        fields_q=fields_q,
-                        lits_q=lits_q,
-                        value_indexer=resolved_value_indexer,
+                try:
+                    fields_q, lits_q = self.ast_parser.parse_fields_and_literals(
+                        test_sql,
                         known_columns=all_columns,
-                        processed_metadata=resolved_metadata,
-                        suppressed_tables=suppressed_tables,
-                        question=st["question"],
                     )
-                )
-                st["grounded_from_sql"].extend(sql_grounded)
+                    st["fields_harvested"] = fields_q
+                    st["literals_extracted"] = lits_q
 
-                if mismatches:
-                    st["mismatches_detected"].extend(mismatches)
+                    new_cols, mismatches, warning_lines, sql_grounded = (
+                        self._detect_literal_mismatches(
+                            test_sql=test_sql,
+                            fields_q=fields_q,
+                            lits_q=lits_q,
+                            value_indexer=resolved_value_indexer,
+                            known_columns=all_columns,
+                            processed_metadata=resolved_metadata,
+                            suppressed_tables=suppressed_tables,
+                            question=st["question"],
+                        )
+                    )
+                    st["grounded_from_sql"].extend(sql_grounded)
 
-                if warning_lines and wave < retries_limit:
-                    variant: SchemaVariant = st["variant"]
-                    st["current_schema"].update(new_cols)
-                    schema_in_sys = bool(
-                        variant.extra_metadata.get("schema_in_system", False)
-                    )
-                    if not st["current_schema"].issubset(variant.schema_cols):
-                        schema_in_sys = False
+                    if mismatches:
+                        st["mismatches_detected"].extend(mismatches)
 
-                    reprompt_guidance = SCHEMA_LINKING_RETRY_GUIDANCE_TEMPLATE.format(
-                        previous_sql=test_sql,
-                        warnings="\n".join(warning_lines),
+                    if warning_lines and wave < retries_limit:
+                        variant: SchemaVariant = st["variant"]
+                        st["current_schema"].update(new_cols)
+                        schema_in_sys = bool(
+                            variant.extra_metadata.get("schema_in_system", False)
+                        )
+                        if not st["current_schema"].issubset(variant.schema_cols):
+                            schema_in_sys = False
+
+                        reprompt_guidance = SCHEMA_LINKING_RETRY_GUIDANCE_TEMPLATE.format(
+                            previous_sql=test_sql,
+                            warnings="\n".join(warning_lines),
+                        )
+                        retry_msgs, _ = self.context_builder.build_variant_messages(
+                            question=st["question"],
+                            schema_cols=st["current_schema"],
+                            profile_type=variant.profile_type,
+                            processed_metadata=resolved_metadata,
+                            raw_profile=resolved_raw_profile,
+                            as_of_date=st["as_of_date"],
+                            readme_notes=variant.sme_context,
+                            rulebook_context=variant.rulebook_context,
+                            grounded_literals=self.deduplicate_grounded_literals(
+                                [*variant.grounded_literals, *st["grounded_from_sql"]]
+                            ),
+                            reprompt_warning=reprompt_guidance,
+                            schema_in_system=schema_in_sys,
+                        )
+                        st["retry_messages"] = retry_msgs
+                        retry_indices.append(st_idx)
+                except Exception as exc:
+                    logger.warning(
+                        "Isolated schema linking wave error for question %s (case=%s, wave=%d): %s",
+                        st.get("question_id"),
+                        st["variant"].case_name,
+                        wave,
+                        exc,
+                        exc_info=True,
                     )
-                    retry_msgs, _ = self.context_builder.build_variant_messages(
-                        question=st["question"],
-                        schema_cols=st["current_schema"],
-                        profile_type=variant.profile_type,
-                        processed_metadata=resolved_metadata,
-                        raw_profile=resolved_raw_profile,
-                        as_of_date=st["as_of_date"],
-                        readme_notes=variant.sme_context,
-                        rulebook_context=variant.rulebook_context,
-                        grounded_literals=self.deduplicate_grounded_literals(
-                            [*variant.grounded_literals, *st["grounded_from_sql"]]
-                        ),
-                        reprompt_warning=reprompt_guidance,
-                        schema_in_system=schema_in_sys,
-                    )
-                    st["retry_messages"] = retry_msgs
-                    retry_indices.append(st_idx)
+                    st["retry_messages"] = None
 
             if not retry_indices:
                 break
@@ -983,109 +1019,119 @@ class TaskAlignedSchemaLinker:
 
         for q_idx, (q_id, q_text, as_of_date) in enumerate(normalized_questions):
             q_states = [states[i] for i in per_q_state_indices[q_idx]]
-            linked_fields: set[str] = set()
-            traces: list[VariantExecutionTrace] = []
-            grounded_candidates: list[dict[str, Any]] = []
-            q_total_retries = 0
-            q_llm_calls = 0
-            q_fast_path = False
+            try:
+                linked_fields: set[str] = set()
+                traces: list[VariantExecutionTrace] = []
+                grounded_candidates: list[dict[str, Any]] = []
+                q_total_retries = 0
+                q_llm_calls = 0
+                q_fast_path = False
 
-            for st in q_states:
-                variant = st["variant"]
-                linked_fields.update(st["fields_harvested"])
-                q_total_retries += st["retry_count"]
-                q_llm_calls += st["llm_calls"]
-                if variant.extra_metadata.get("small_db_fast_path", False):
-                    q_fast_path = True
+                for st in q_states:
+                    variant = st["variant"]
+                    linked_fields.update(st["fields_harvested"])
+                    q_total_retries += st["retry_count"]
+                    q_llm_calls += st["llm_calls"]
+                    if variant.extra_metadata.get("small_db_fast_path", False):
+                        q_fast_path = True
 
-                grounded_candidates.extend(variant.grounded_literals)
-                grounded_candidates.extend(st["grounded_from_sql"])
+                    grounded_candidates.extend(variant.grounded_literals)
+                    grounded_candidates.extend(st["grounded_from_sql"])
 
-                traces.append(
-                    VariantExecutionTrace(
-                        case_name=variant.case_name,
-                        profile_type=variant.profile_type,
-                        initial_sql=st["initial_sql"],
-                        final_sql=st["final_sql"],
-                        retry_count=st["retry_count"],
-                        fields_harvested=set(st["fields_harvested"]),
-                        literals_extracted=set(st["literals_extracted"]),
-                        description=variant.description,
-                        mismatches_detected=list(st["mismatches_detected"]),
+                    traces.append(
+                        VariantExecutionTrace(
+                            case_name=variant.case_name,
+                            profile_type=variant.profile_type,
+                            initial_sql=st["initial_sql"],
+                            final_sql=st["final_sql"],
+                            retry_count=st["retry_count"],
+                            fields_harvested=set(st["fields_harvested"]),
+                            literals_extracted=set(st["literals_extracted"]),
+                            description=variant.description,
+                            mismatches_detected=list(st["mismatches_detected"]),
+                        )
                     )
-                )
 
-            all_sqls = [t.final_sql for t in traces] + [t.initial_sql for t in traces]
-            discovered_aliases = SchemaPostProcessor.extract_table_aliases(all_sqls)
+                all_sqls = [t.final_sql for t in traces] + [t.initial_sql for t in traces]
+                discovered_aliases = SchemaPostProcessor.extract_table_aliases(all_sqls)
 
-            _, harvested_canonical = SchemaPostProcessor.post_process_linked_schema(
-                raw_fields=linked_fields,
-                processed_metadata=resolved_metadata,
-                table_aliases=discovered_aliases,
-                always_quote=True,
-            )
-
-            raw_final_schema = self.preserve_linking_keys(
-                linked_fields=harvested_canonical or linked_fields,
-                raw_profile=resolved_raw_profile,
-                processed_metadata=resolved_metadata,
-            )
-            if q_fast_path:
-                col_dict = extract_column_dict(resolved_metadata)
-                raw_tables = (
-                    resolved_raw_profile.get("tables", {})
-                    if isinstance(resolved_raw_profile, dict)
-                    and isinstance(resolved_raw_profile.get("tables"), dict)
-                    else {}
-                )
-                active_full_cols: set[str] = set()
-                for col_key in self.context_builder.get_all_tables_and_columns(
-                    resolved_metadata,
-                    raw_profile=resolved_raw_profile,
-                ):
-                    if "." not in col_key:
-                        continue
-                    meta = col_dict.get(col_key, {})
-                    tbl_k, col_k = col_key.split(".", 1)
-                    raw_tbl = raw_tables.get(tbl_k)
-                    raw_tbl_cols = (
-                        raw_tbl.get("columns")
-                        if isinstance(raw_tbl, dict) and isinstance(raw_tbl.get("columns"), dict)
-                        else {}
-                    )
-                    raw_c = raw_tbl_cols.get(col_k, {})
-                    fmt = str(
-                        (meta.get("data_format") if isinstance(meta, dict) else "")
-                        or (raw_c.get("data_format") if isinstance(raw_c, dict) else "")
-                        or ""
-                    ).strip().upper()
-                    if fmt == "EMPTY":
-                        continue
-                    active_full_cols.add(f"{quote_ident(tbl_k)}.{quote_ident(col_k)}")
-                raw_final_schema = set(raw_final_schema) | active_full_cols
-            quoted_schema, canonical_schema = (
-                SchemaPostProcessor.post_process_linked_schema(
-                    raw_fields=raw_final_schema,
+                _, harvested_canonical = SchemaPostProcessor.post_process_linked_schema(
+                    raw_fields=linked_fields,
                     processed_metadata=resolved_metadata,
                     table_aliases=discovered_aliases,
                     always_quote=True,
                 )
-            )
 
-            preserved_keys = canonical_schema - harvested_canonical
-            final_grounded = self.deduplicate_grounded_literals(grounded_candidates)
+                raw_final_schema = self.preserve_linking_keys(
+                    linked_fields=harvested_canonical or linked_fields,
+                    raw_profile=resolved_raw_profile,
+                    processed_metadata=resolved_metadata,
+                )
+                if q_fast_path:
+                    col_dict = extract_column_dict(resolved_metadata)
+                    raw_tables = (
+                        resolved_raw_profile.get("tables", {})
+                        if isinstance(resolved_raw_profile, dict)
+                        and isinstance(resolved_raw_profile.get("tables"), dict)
+                        else {}
+                    )
+                    active_full_cols: set[str] = set()
+                    for col_key in self.context_builder.get_all_tables_and_columns(
+                        resolved_metadata,
+                        raw_profile=resolved_raw_profile,
+                    ):
+                        if "." not in col_key:
+                            continue
+                        meta = col_dict.get(col_key, {})
+                        tbl_k, col_k = col_key.split(".", 1)
+                        raw_tbl = raw_tables.get(tbl_k)
+                        raw_tbl_cols = (
+                            raw_tbl.get("columns")
+                            if isinstance(raw_tbl, dict)
+                            and isinstance(raw_tbl.get("columns"), dict)
+                            else {}
+                        )
+                        raw_c = raw_tbl_cols.get(col_k, {})
+                        fmt = str(
+                            (meta.get("data_format") if isinstance(meta, dict) else "")
+                            or (raw_c.get("data_format") if isinstance(raw_c, dict) else "")
+                            or ""
+                        ).strip().upper()
+                        if fmt == "EMPTY":
+                            continue
+                        active_full_cols.add(f"{quote_ident(tbl_k)}.{quote_ident(col_k)}")
+                    raw_final_schema = set(raw_final_schema) | active_full_cols
+                quoted_schema, canonical_schema = (
+                    SchemaPostProcessor.post_process_linked_schema(
+                        raw_fields=raw_final_schema,
+                        processed_metadata=resolved_metadata,
+                        table_aliases=discovered_aliases,
+                        always_quote=True,
+                    )
+                )
 
-            result = SchemaLinkingResult(
-                final_linked_schema=quoted_schema,
-                canonical_schema=canonical_schema,
-                variant_traces=traces,
-                total_retries=q_total_retries,
-                all_harvested_fields=linked_fields,
-                preserved_keys=preserved_keys,
-                grounded_literals=final_grounded,
-                llm_calls=q_llm_calls,
-                small_db_fast_path=q_fast_path,
-            )
+                preserved_keys = canonical_schema - harvested_canonical
+                final_grounded = self.deduplicate_grounded_literals(grounded_candidates)
+
+                result = SchemaLinkingResult(
+                    final_linked_schema=quoted_schema,
+                    canonical_schema=canonical_schema,
+                    variant_traces=traces,
+                    total_retries=q_total_retries,
+                    all_harvested_fields=linked_fields,
+                    preserved_keys=preserved_keys,
+                    grounded_literals=final_grounded,
+                    llm_calls=q_llm_calls,
+                    small_db_fast_path=q_fast_path,
+                )
+            except Exception:
+                logger.exception(
+                    "Isolated schema linking consolidation error for question %s (index=%d)",
+                    q_id,
+                    q_idx,
+                )
+                result = SchemaLinkingResult()
+
             results.append(result)
 
             if cache_dir is not None:

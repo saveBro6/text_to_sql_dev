@@ -1059,3 +1059,117 @@ def test_sql_generator_recovers_from_deep_nesting_validation_error(
     assert any("lồng nhau quá sâu" in issue for issue in res.attempts[0].validation_issues)
     assert res.execution is not None
     assert res.execution.rows == [(200000.0,)]
+
+
+def test_result_formatter_coerces_iso_date_and_month_from_string() -> None:
+    formatter = ResultFormatter()
+
+    t_date, a_date, _ = formatter.format_result(
+        ExecutionResult(success=True, columns=["day"], rows=[("2025-11-15",)]),
+        "string",
+    )
+    assert (t_date, a_date) == ("date", "2025-11-15")
+
+    t_month, a_month, _ = formatter.format_result(
+        ExecutionResult(success=True, columns=["month"], rows=[("2025-08",)]),
+        "string",
+    )
+    assert (t_month, a_month) == ("date", "2025-08")
+
+    # Invalid calendar dates must not be coerced to date
+    t_invalid, a_invalid, _ = formatter.format_result(
+        ExecutionResult(success=True, columns=["code"], rows=[("2025-02-30",)]),
+        "string",
+    )
+    assert (t_invalid, a_invalid) == ("string", "2025-02-30")
+
+    # Regular entity strings stay string
+    t_str, a_str, _ = formatter.format_result(
+        ExecutionResult(success=True, columns=["name"], rows=[("Sting dâu 330ml",)]),
+        "string",
+    )
+    assert (t_str, a_str) == ("string", "Sting dâu 330ml")
+
+
+def test_self_consistency_unifies_mixed_string_and_date_iso_candidates(
+    tmp_path: Path,
+) -> None:
+    db_path = _build_test_db(tmp_path / "biz_date_sc.db")
+    meta = _sample_meta()
+
+    cand_date = 'Date</think>\nTYPE: date\n```sql\nSELECT \'2026-01-18\'\n```'
+    cand_str = 'String</think>\nTYPE: string\n```sql\nSELECT \'2026-01-18\'\n```'
+
+    # 3 date + 4 string would split without ResultFormatter coercion; with coercion all 7 merge
+    fake_llm = ScriptedLLMEngine([
+        [cand_date, cand_date, cand_date, cand_str, cand_str, cand_str, cand_str]
+    ])
+    generator = SQLGenerator(
+        llm_engine=fake_llm,
+        max_retries=0,
+        num_candidates=7,
+        abstain_threshold=0.5,
+    )
+    results = generator.generate_batch(
+        questions=[QuestionItem("q_date_sc", "biz_date", "Ngày nào bán đắt nhất?", "2026-03-31")],
+        linking_results=[
+            SchemaLinkingResult(
+                final_linked_schema={'"Sales"."revenue"', '"Sales"."status"'},
+                canonical_schema={"Sales.revenue", "Sales.status"},
+            )
+        ],
+        processed_metadata=meta,
+        db_path=db_path,
+    )
+    assert len(results) == 1
+    sc = results[0].self_consistency
+    assert sc is not None
+    assert sc.decision == "answer"
+    assert sc.final_type == "date"
+    assert sc.final_answer == "2026-01-18"
+    assert len(sc.clusters) == 1
+    assert sc.clusters[0].votes == 7
+
+
+def test_sql_generator_isolates_per_question_and_slot_exceptions(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    db_path = _build_test_db(tmp_path / "biz_iso.db")
+    meta = _sample_meta()
+
+    ok_sql = 'OK</think>\nTYPE: number\n```sql\nSELECT SUM("revenue") FROM "Sales" WHERE "status" = \'Hoàn thành\'\n```'
+    boom_sql = 'BOOM</think>\nTYPE: number\n```sql\nSELECT 1 AS "__TRIGGER_BOOM__"\n```'
+
+    fake_llm = ScriptedLLMEngine([[boom_sql, ok_sql]])
+    generator = SQLGenerator(llm_engine=fake_llm, max_retries=0, num_candidates=1)
+
+    orig_validate = generator.validator.validate
+
+    def _flaky_validate(sql: str) -> Any:
+        if "__TRIGGER_BOOM__" in sql:
+            raise RuntimeError("synthetic validator crash")
+        return orig_validate(sql)
+
+    monkeypatch.setattr(generator.validator, "validate", _flaky_validate)
+
+    link_res = SchemaLinkingResult(
+        final_linked_schema={'"Sales"."revenue"', '"Sales"."status"'},
+        canonical_schema={"Sales.revenue", "Sales.status"},
+    )
+    results = generator.generate_batch(
+        questions=[
+            QuestionItem("q_boom", "biz_iso", "Câu lỗi?", "2026-03-31"),
+            QuestionItem("q_ok", "biz_iso", "Tổng doanh thu?", "2026-03-31"),
+        ],
+        linking_results=[link_res, link_res],
+        processed_metadata=meta,
+        db_path=db_path,
+    )
+    assert len(results) == 2
+    assert results[0].abstain_triggered is True
+    assert results[0].abstain_reason == "candidate_exception:RuntimeError"
+    assert results[1].abstain_triggered is False
+    assert results[1].execution is not None
+    assert results[1].execution.rows == [(200000.0,)]
+

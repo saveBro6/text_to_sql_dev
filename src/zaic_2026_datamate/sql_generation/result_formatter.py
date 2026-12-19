@@ -16,6 +16,9 @@ from zaic_2026_datamate.sql_generation.sqlite_executor import normalize_date_str
 
 _NON_ALNUM_SPACE_RE: re.Pattern[str] = re.compile(r"[^\w\s]", re.UNICODE)
 _MULTISPACE_RE: re.Pattern[str] = re.compile(r"\s+")
+_STRICT_ISO_DATE_OR_MONTH_RE: re.Pattern[str] = re.compile(
+    r"^\d{4}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?$"
+)
 _BOOLEAN_TRUE_STRINGS: frozenset[str] = frozenset({
     "true",
     "1",
@@ -220,6 +223,10 @@ class ResultFormatter:
             if len(rows) != 1 or len(rows[0]) != 1 or rows[0][0] is None:
                 return "abstain", None, None
             formatted_str = unicodedata.normalize("NFC", str(rows[0][0])).strip()
+            if _STRICT_ISO_DATE_OR_MONTH_RE.fullmatch(formatted_str):
+                normalized_date = normalize_date_string(formatted_str)
+                if normalized_date == formatted_str:
+                    return "date", normalized_date, None
             return "string", formatted_str, None
 
         if target_type == "list":

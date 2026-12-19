@@ -1472,4 +1472,181 @@ def test_small_db_fast_path_preserves_all_active_columns_and_skips_empty() -> No
         val_idx.close()
 
 
+def test_low_cardinality_unigram_grounding_and_small_table_expansion() -> None:
+    """Verify exact low-cardinality unigram grounding (holidays/short enums) and small-table sibling expansion."""
+    metadata, raw_profile = _build_sample_schema()
+    # Add a 7-column calendar lookup table and a low-cardinality unit column
+    cal_cols = {
+        "date": ("ISO_DATE", "TEXT", 1461, ["2025-01-29", "2026-02-17"]),
+        "weekday": ("INTEGER", "INTEGER", 7, ["1", "2", "3"]),
+        "lunar_day": ("INTEGER", "INTEGER", 30, ["1", "2", "23"]),
+        "lunar_month": ("INTEGER", "INTEGER", 12, ["1", "12"]),
+        "lunar_year": ("INTEGER", "INTEGER", 5, ["2025", "2026"]),
+        "lunar_leap": ("INTEGER", "INTEGER", 2, ["0", "1"]),
+        "holiday": (
+            "STRING",
+            "TEXT",
+            7,
+            ["Tết", "30/4", "1/5", "2/9", "Giỗ tổ", "Trung thu", "Tết Dương lịch"],
+        ),
+    }
+    for cname, (fmt, stype, dist, samples) in cal_cols.items():
+        meta_entry = _make_col_meta(
+            "calendar",
+            cname,
+            sqlite_type=stype,
+            data_format=fmt,
+            samples=samples,
+        )
+        meta_entry["distinct_count"] = dist
+        metadata[f"calendar.{cname}"] = meta_entry
+
+    unit_meta = _make_col_meta(
+        "order_items",
+        "unit",
+        data_format="STRING",
+        samples=["lon", "con", "quả", "bình", "bao", "phần", "cây"],
+    )
+    unit_meta["distinct_count"] = 7
+    metadata["order_items.unit"] = unit_meta
+
+    val_idx = HybridValueIndexer()
+    val_idx.build_index(metadata)
+    try:
+        builder = SchemaContextBuilder()
+
+        # 1. Accented holiday unigram ('tết') grounds calendar.holiday AND expands all 7 calendar cols
+        ctx_tet = builder.retrieve_focused_context(
+            question="check giùm doanh thu tết năm nay so với tết năm trước",
+            value_indexer=val_idx,
+            vector_indexer=None,
+            processed_metadata=metadata,
+            raw_profile=raw_profile,
+        )
+        assert any(
+            g["column"] == "calendar.holiday" and g["canonical_value"] == "Tết"
+            for g in ctx_tet.grounded_literals
+        )
+        for cname in cal_cols:
+            assert f"calendar.{cname}" in ctx_tet.focused_cols
+
+        # 2. Numeric/slash holiday token ('1/5', '30/4', '2/9') matches exactly, while '1.5' and '02/09/2026' do not
+        ctx_slash = builder.retrieve_focused_context(
+            question="doanh thu dịp 30/4 và 1/5 là bao nhiêu?",
+            value_indexer=val_idx,
+            vector_indexer=None,
+            processed_metadata=metadata,
+            raw_profile=raw_profile,
+        )
+        matched_vals = {
+            g["canonical_value"]
+            for g in ctx_slash.grounded_literals
+            if g["column"] == "calendar.holiday"
+        }
+        assert {"30/4", "1/5"}.issubset(matched_vals)
+
+        ctx_decimal = builder.retrieve_focused_context(
+            question="từ ngày 02/09/2026 tăng giá 1.5 lần",
+            value_indexer=val_idx,
+            vector_indexer=None,
+            processed_metadata=metadata,
+            raw_profile=raw_profile,
+        )
+        assert not any(g["column"] == "calendar.holiday" for g in ctx_decimal.grounded_literals)
+
+        # 3. Diacritic homographs & Vietnamese interrogative bigrams do not false-match unit values
+        ctx_no_fp = builder.retrieve_focused_context(
+            question="công nợ lớn nhất bán qua điện thoại còn mấy, trung bình là bao nhiêu phần trăm?",
+            value_indexer=val_idx,
+            vector_indexer=None,
+            processed_metadata=metadata,
+            raw_profile=raw_profile,
+        )
+        assert not any(g["column"] == "order_items.unit" for g in ctx_no_fp.grounded_literals)
+
+        # 4. Unaccented question matches 'tet' -> 'Tết' while skipping ambiguous function words ('con', 'lon')
+        ctx_unacc = builder.retrieve_focused_context(
+            question="doanh thu tet nam nay con bao nhieu lon",
+            value_indexer=val_idx,
+            vector_indexer=None,
+            processed_metadata=metadata,
+            raw_profile=raw_profile,
+        )
+        assert any(
+            g["column"] == "calendar.holiday" and g["canonical_value"] == "Tết"
+            for g in ctx_unacc.grounded_literals
+        )
+        assert not any(g["column"] == "order_items.unit" for g in ctx_unacc.grounded_literals)
+    finally:
+        val_idx.close()
+
+
+def test_task_aligned_linker_forwards_repetition_penalty_and_isolates_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify repetition_penalty is passed to LLM and per-question exceptions do not abort link_batch."""
+    from zaic_2026_datamate.constants import DEFAULT_LINKING_REPETITION_PENALTY
+
+    metadata, raw_profile = _build_sample_schema()
+    val_idx, vec_idx = _build_indexers(metadata)
+    recorded_kwargs: list[dict[str, Any]] = []
+
+    class _PenaltyCapturingEngine:
+        def generate(
+            self,
+            prompts: Any,
+            max_tokens: int | None = None,
+            temperature: float = 0.0,
+            repetition_penalty: float = 1.0,
+            seed: int | None = None,
+            enable_thinking: bool = False,
+            stop: list[str] | None = None,
+        ) -> list[str]:
+            recorded_kwargs.append({
+                "repetition_penalty": repetition_penalty,
+                "temperature": temperature,
+                "seed": seed,
+            })
+            return [
+                'SELECT T1."order_id" FROM "orders" AS T1 WHERE T1."status" = \'Hoàn thành\';'
+                for _ in prompts
+            ]
+
+    try:
+        linker = TaskAlignedSchemaLinker(
+            llm_engine=_PenaltyCapturingEngine(),
+            context_builder=SchemaContextBuilder(enable_small_db_fast_path=True),
+            max_retries=0,
+        )
+
+        orig_build = linker.context_builder.build_variants
+
+        def _flaky_build_variants(**kwargs: Any) -> Any:
+            if "BOOM" in str(kwargs.get("question", "")):
+                raise RuntimeError("synthetic variant error")
+            return orig_build(**kwargs)
+
+        monkeypatch.setattr(linker.context_builder, "build_variants", _flaky_build_variants)
+
+        results = linker.link_batch(
+            [
+                {"id": "q_bad", "question": "BOOM trigger", "as_of_date": "2026-06-01"},
+                {"id": "q_good", "question": "Tổng doanh thu?", "as_of_date": "2026-06-01"},
+            ],
+            processed_metadata=metadata,
+            value_indexer=val_idx,
+            vector_indexer=vec_idx,
+            raw_profile=raw_profile,
+            cases="ce",
+        )
+        assert len(results) == 2
+        assert results[0].final_linked_schema == set()
+        assert "orders.order_id" in results[1].canonical_schema
+        assert recorded_kwargs
+        assert recorded_kwargs[0]["repetition_penalty"] == DEFAULT_LINKING_REPETITION_PENALTY
+    finally:
+        val_idx.close()
+
+
+
 

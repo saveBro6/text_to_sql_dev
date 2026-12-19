@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +58,7 @@ from zaic_2026_datamate.sql_generation.sqlite_executor import (
 _STATIC_TYPED_SQL_STRUCTURED_OUTPUT: dict[str, str] = {
     "grammar": TYPED_SQL_STRUCTURE_GRAMMAR,
 }
+logger = logging.getLogger(__name__)
 
 
 class SQLGenerator:
@@ -181,17 +183,30 @@ class SQLGenerator:
             business_readme=business_readme,
         )
 
-        base_conversations: list[list[ChatMessage]] = [
-            build_sql_generation_messages(
-                question=q.question,
-                as_of_date=q.as_of_date,
-                linking_result=link_res,
-                processed_metadata=processed_metadata,
-                raw_profile=raw_profile,
-                system_prompt=shared_system_prompt,
-            )
-            for q, link_res in zip(questions, linking_results, strict=True)
-        ]
+        num_cands = self.num_candidates
+
+        base_conversations: list[list[ChatMessage] | None] = []
+        prompt_errors: list[str | None] = []
+        for q, link_res in zip(questions, linking_results, strict=True):
+            try:
+                base_conversations.append(
+                    build_sql_generation_messages(
+                        question=q.question,
+                        as_of_date=q.as_of_date,
+                        linking_result=link_res,
+                        processed_metadata=processed_metadata,
+                        raw_profile=raw_profile,
+                        system_prompt=shared_system_prompt,
+                    )
+                )
+                prompt_errors.append(None)
+            except Exception as exc:
+                logger.exception(
+                    "Isolated SQL prompt build error for question %s",
+                    q.id,
+                )
+                base_conversations.append(None)
+                prompt_errors.append(f"prompt_build_exception:{type(exc).__name__}")
 
         structured_output_spec: dict[str, Any] | None = (
             _STATIC_TYPED_SQL_STRUCTURED_OUTPUT
@@ -199,20 +214,30 @@ class SQLGenerator:
             else None
         )
 
-        num_cands = self.num_candidates
-        total_slots = len(questions) * num_cands
-
         # Keep all K candidates of each question contiguous to maximize vLLM APC hit rate
-        conversations: list[list[ChatMessage]] = [
-            list(base_conversations[q_idx])
-            for q_idx in range(len(questions))
-            for _ in range(num_cands)
-        ]
-        results: list[SQLGenerationResult] = [
-            SQLGenerationResult() for _ in range(total_slots)
-        ]
-        last_failure_codes: list[str | None] = [None for _ in range(total_slots)]
-        pending_slots: list[int] = list(range(total_slots))
+        conversations: list[list[ChatMessage]] = []
+        results: list[SQLGenerationResult] = []
+        last_failure_codes: list[str | None] = []
+        pending_slots: list[int] = []
+        for q_idx in range(len(questions)):
+            base_conv = base_conversations[q_idx]
+            err_code = prompt_errors[q_idx]
+            for _ in range(num_cands):
+                slot_idx = len(results)
+                if base_conv is not None:
+                    conversations.append(list(base_conv))
+                    results.append(SQLGenerationResult())
+                    last_failure_codes.append(None)
+                    pending_slots.append(slot_idx)
+                else:
+                    conversations.append([])
+                    results.append(
+                        SQLGenerationResult(
+                            abstain_triggered=True,
+                            abstain_reason=err_code,
+                        )
+                    )
+                    last_failure_codes.append(err_code)
 
         for wave in range(self.max_retries + 1):
             if not pending_slots:
@@ -240,88 +265,100 @@ class SQLGenerator:
                 res.llm_calls += 1
                 res.retry_count = wave
 
-                parsed = parse_typed_sql_output(raw_output)
-                res.thinking_trace = parsed.thinking_trace
-                res.predicted_type = parsed.predicted_type
-                res.reason = parsed.reason
+                try:
+                    parsed = parse_typed_sql_output(raw_output)
+                    res.thinking_trace = parsed.thinking_trace
+                    res.predicted_type = parsed.predicted_type
+                    res.reason = parsed.reason
 
-                if parsed.sql and not res.initial_sql:
-                    res.initial_sql = parsed.sql
-                res.final_sql = parsed.sql
+                    if parsed.sql and not res.initial_sql:
+                        res.initial_sql = parsed.sql
+                    res.final_sql = parsed.sql
 
-                attempt = SQLAttempt(
-                    attempt_index=wave,
-                    raw_output=raw_output,
-                    thinking_trace=parsed.thinking_trace,
-                    predicted_type=parsed.predicted_type,
-                    extracted_sql=parsed.sql,
-                    reason=parsed.reason,
-                    parse_issues=list(parsed.parse_issues),
-                )
+                    attempt = SQLAttempt(
+                        attempt_index=wave,
+                        raw_output=raw_output,
+                        thinking_trace=parsed.thinking_trace,
+                        predicted_type=parsed.predicted_type,
+                        extracted_sql=parsed.sql,
+                        reason=parsed.reason,
+                        parse_issues=list(parsed.parse_issues),
+                    )
 
-                failure_code: str | None = None
-                feedback: str | None = None
+                    failure_code: str | None = None
+                    feedback: str | None = None
 
-                if parsed.parse_issues:
+                    if parsed.parse_issues:
+                        res.is_valid_syntax = False
+                        res.execution = None
+                        failure_code = "sql_parse_error"
+                        feedback = "\n".join(parsed.parse_issues)
+                    elif parsed.predicted_type == "unanswerable":
+                        res.is_valid_syntax = True
+                        res.execution = None
+                        res.abstain_triggered = False
+                        res.abstain_reason = None
+                        last_failure_codes[slot] = None
+                        res.attempts.append(attempt)
+                        continue
+                    else:
+                        validation = self.validator.validate(parsed.sql)
+                        attempt.validation_issues = list(validation.issues)
+                        res.is_valid_syntax = validation.is_valid
+                        if not validation.is_valid:
+                            res.execution = None
+                            failure_code = "sql_validation_error"
+                            feedback = "\n".join(validation.issues)
+                        else:
+                            exec_res = executor.execute(parsed.sql)
+                            res.execution = exec_res
+                            attempt.execution_success = exec_res.success
+                            attempt.execution_error = exec_res.error
+                            attempt.row_count = len(exec_res.rows)
+                            attempt.columns = list(exec_res.columns)
+                            attempt.sample_rows = [list(r) for r in exec_res.rows[:5]]
+
+                            if not exec_res.success:
+                                failure_code = "sqlite_runtime_error"
+                                feedback = exec_res.error or "Lỗi thực thi truy vấn SQLite."
+                            else:
+                                anomaly_code, anomaly_msg = check_execution_anomalies(
+                                    exec_res,
+                                    parsed.predicted_type,
+                                    abstain_on_zero_scalar=self.abstain_on_zero_scalar,
+                                )
+                                attempt.anomaly_code = anomaly_code
+                                attempt.anomaly_message = anomaly_msg
+                                if anomaly_code is not None:
+                                    failure_code = anomaly_code
+                                    feedback = anomaly_msg
+
+                    res.attempts.append(attempt)
+                    last_failure_codes[slot] = failure_code
+
+                    if failure_code is None:
+                        res.abstain_triggered = False
+                        res.abstain_reason = None
+                    elif wave < self.max_retries:
+                        conversations[slot] = append_repair_turn(
+                            conversations[slot],
+                            failed_type=parsed.predicted_type,
+                            failed_sql=parsed.sql,
+                            raw_payload_snippet=raw_output,
+                            error_feedback=feedback or failure_code,
+                        )
+                        next_pending.append(slot)
+                except Exception as exc:
+                    q_id = questions[slot // num_cands].id
+                    logger.exception(
+                        "Isolated candidate processing error for question %s (slot=%d, wave=%d)",
+                        q_id,
+                        slot,
+                        wave,
+                    )
                     res.is_valid_syntax = False
                     res.execution = None
-                    failure_code = "sql_parse_error"
-                    feedback = "\n".join(parsed.parse_issues)
-                elif parsed.predicted_type == "unanswerable":
-                    res.is_valid_syntax = True
-                    res.execution = None
-                    res.abstain_triggered = False
-                    res.abstain_reason = None
-                    last_failure_codes[slot] = None
-                    res.attempts.append(attempt)
-                    continue
-                else:
-                    validation = self.validator.validate(parsed.sql)
-                    attempt.validation_issues = list(validation.issues)
-                    res.is_valid_syntax = validation.is_valid
-                    if not validation.is_valid:
-                        res.execution = None
-                        failure_code = "sql_validation_error"
-                        feedback = "\n".join(validation.issues)
-                    else:
-                        exec_res = executor.execute(parsed.sql)
-                        res.execution = exec_res
-                        attempt.execution_success = exec_res.success
-                        attempt.execution_error = exec_res.error
-                        attempt.row_count = len(exec_res.rows)
-                        attempt.columns = list(exec_res.columns)
-                        attempt.sample_rows = [list(r) for r in exec_res.rows[:5]]
-
-                        if not exec_res.success:
-                            failure_code = "sqlite_runtime_error"
-                            feedback = exec_res.error or "Lỗi thực thi truy vấn SQLite."
-                        else:
-                            anomaly_code, anomaly_msg = check_execution_anomalies(
-                                exec_res,
-                                parsed.predicted_type,
-                                abstain_on_zero_scalar=self.abstain_on_zero_scalar,
-                            )
-                            attempt.anomaly_code = anomaly_code
-                            attempt.anomaly_message = anomaly_msg
-                            if anomaly_code is not None:
-                                failure_code = anomaly_code
-                                feedback = anomaly_msg
-
-                res.attempts.append(attempt)
-                last_failure_codes[slot] = failure_code
-
-                if failure_code is None:
-                    res.abstain_triggered = False
-                    res.abstain_reason = None
-                elif wave < self.max_retries:
-                    conversations[slot] = append_repair_turn(
-                        conversations[slot],
-                        failed_type=parsed.predicted_type,
-                        failed_sql=parsed.sql,
-                        raw_payload_snippet=raw_output,
-                        error_feedback=feedback or failure_code,
-                    )
-                    next_pending.append(slot)
+                    last_failure_codes[slot] = f"candidate_exception:{type(exc).__name__}"
 
             pending_slots = next_pending
 
@@ -363,55 +400,78 @@ class SQLGenerator:
             return [cands[0] for cands in all_candidates]
 
         aggregated: list[SQLGenerationResult] = []
-        for cands in all_candidates:
-            outcomes: list[CandidateOutcome] = []
-            for cand_idx, cand in enumerate(cands):
-                fmt_type, fmt_answer, fmt_reason = self.formatter.format_result(
-                    cand.execution,
-                    cand.predicted_type,
-                    abstain_triggered=cand.abstain_triggered,
-                    reason=cand.reason,
-                )
-                outcomes.append(
-                    CandidateOutcome(
-                        candidate_index=cand_idx,
-                        seed=self.seed + cand_idx,
-                        formatted_type=fmt_type,
-                        formatted_answer=fmt_answer,
-                        formatted_reason=fmt_reason,
-                        generation=cand,
-                    )
-                )
-
-            decision = select_self_consistency_answer(
-                outcomes,
-                abstain_threshold=self.abstain_threshold,
-            )
+        for q_item, cands in zip(questions, all_candidates, strict=True):
             total_llm_calls = sum(cand.llm_calls for cand in cands)
-
-            if (
-                decision.decision == "answer"
-                and decision.selected_candidate_index is not None
-            ):
-                winner = cands[decision.selected_candidate_index]
-                aggregated.append(
-                    SQLGenerationResult(
-                        initial_sql=winner.initial_sql,
-                        final_sql=winner.final_sql,
-                        predicted_type=winner.predicted_type,
-                        reason=winner.reason,
-                        thinking_trace=winner.thinking_trace,
-                        retry_count=winner.retry_count,
-                        attempts=list(winner.attempts),
-                        execution=winner.execution,
-                        is_valid_syntax=winner.is_valid_syntax,
-                        llm_calls=total_llm_calls,
-                        abstain_triggered=False,
-                        abstain_reason=None,
-                        self_consistency=decision,
+            try:
+                outcomes: list[CandidateOutcome] = []
+                for cand_idx, cand in enumerate(cands):
+                    fmt_type, fmt_answer, fmt_reason = self.formatter.format_result(
+                        cand.execution,
+                        cand.predicted_type,
+                        abstain_triggered=cand.abstain_triggered,
+                        reason=cand.reason,
                     )
+                    outcomes.append(
+                        CandidateOutcome(
+                            candidate_index=cand_idx,
+                            seed=self.seed + cand_idx,
+                            formatted_type=fmt_type,
+                            formatted_answer=fmt_answer,
+                            formatted_reason=fmt_reason,
+                            generation=cand,
+                        )
+                    )
+
+                decision = select_self_consistency_answer(
+                    outcomes,
+                    abstain_threshold=self.abstain_threshold,
                 )
-            else:
+
+                if (
+                    decision.decision == "answer"
+                    and decision.selected_candidate_index is not None
+                ):
+                    winner = cands[decision.selected_candidate_index]
+                    aggregated.append(
+                        SQLGenerationResult(
+                            initial_sql=winner.initial_sql,
+                            final_sql=winner.final_sql,
+                            predicted_type=winner.predicted_type,
+                            reason=winner.reason,
+                            thinking_trace=winner.thinking_trace,
+                            retry_count=winner.retry_count,
+                            attempts=list(winner.attempts),
+                            execution=winner.execution,
+                            is_valid_syntax=winner.is_valid_syntax,
+                            llm_calls=total_llm_calls,
+                            abstain_triggered=False,
+                            abstain_reason=None,
+                            self_consistency=decision,
+                        )
+                    )
+                else:
+                    aggregated.append(
+                        SQLGenerationResult(
+                            initial_sql="",
+                            final_sql="",
+                            predicted_type=None,
+                            reason=None,
+                            thinking_trace="",
+                            retry_count=max((cand.retry_count for cand in cands), default=0),
+                            attempts=[],
+                            execution=None,
+                            is_valid_syntax=False,
+                            llm_calls=total_llm_calls,
+                            abstain_triggered=True,
+                            abstain_reason=decision.selection_reason,
+                            self_consistency=decision,
+                        )
+                    )
+            except Exception as exc:
+                logger.exception(
+                    "Isolated self-consistency aggregation error for question %s",
+                    q_item.id,
+                )
                 aggregated.append(
                     SQLGenerationResult(
                         initial_sql="",
@@ -425,8 +485,7 @@ class SQLGenerator:
                         is_valid_syntax=False,
                         llm_calls=total_llm_calls,
                         abstain_triggered=True,
-                        abstain_reason=decision.selection_reason,
-                        self_consistency=decision,
+                        abstain_reason=f"aggregation_exception:{type(exc).__name__}",
                     )
                 )
 
